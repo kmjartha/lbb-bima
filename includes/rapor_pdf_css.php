@@ -128,6 +128,8 @@ table.t-print tr { page-break-inside: avoid; }
   font-size: 10.5px;
   color: #1f2937;
   background: #f9fafb;
+  text-align: justify;
+  text-justify: inter-word;
 }
 
 /* Signature row — Dompdf has no CSS grid, use a real 4-column table. */
