@@ -142,7 +142,7 @@ function review_queue(array $user, string $semester, string $period, ?int $yearI
                sb.kode AS subj_kode, sb.nama AS subj_nama, e.kode AS elective_kode,
                st.nis, st.nisn, st.nama AS student_nama,
                u.nama AS submitted_by_name, u.niy AS submitted_by_niy,
-               COALESCE(ec.teacher_id, rst_sem.teacher_id, rst_any.teacher_id) AS guru_pengampu_id,
+               COALESCE(rst_sem.teacher_id, rst_any.teacher_id, ec.teacher_id) AS guru_pengampu_id,x
                gu.nama AS guru_pengampu_nama, gu.niy AS guru_pengampu_niy
         FROM final_grades fg
         JOIN rombel   r  ON r.id  = fg.rombel_id
