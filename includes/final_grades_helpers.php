@@ -142,7 +142,7 @@ function review_queue(array $user, string $semester, string $period, ?int $yearI
                sb.kode AS subj_kode, sb.nama AS subj_nama, e.kode AS elective_kode,
                st.nis, st.nisn, st.nama AS student_nama,
                u.nama AS submitted_by_name, u.niy AS submitted_by_niy,
-               COALESCE(rst_sem.teacher_id, rst_any.teacher_id, ec.teacher_id) AS guru_pengampu_id,x
+               COALESCE(rst_sem.teacher_id, rst_any.teacher_id, ec.teacher_id) AS guru_pengampu_id,
                gu.nama AS guru_pengampu_nama, gu.niy AS guru_pengampu_niy
         FROM final_grades fg
         JOIN rombel   r  ON r.id  = fg.rombel_id
@@ -161,7 +161,7 @@ function review_queue(array $user, string $semester, string $period, ?int $yearI
         LEFT JOIN rombel_subject_teachers rst_any
                ON rst_any.rombel_id = fg.rombel_id AND rst_any.subject_id = fg.subject_id
               AND rst_any.semester IS NULL
-        LEFT JOIN teachers gt ON gt.id = COALESCE(ec.teacher_id, rst_sem.teacher_id, rst_any.teacher_id)
+        LEFT JOIN teachers gt ON gt.id = COALESCE(rst_sem.teacher_id, rst_any.teacher_id, ec.teacher_id)
         LEFT JOIN users gu ON gu.id = gt.user_id
         WHERE fg.semester=:sem AND fg.period_kind=:p
           AND fg.status IN ('submitted','revised','approved')
