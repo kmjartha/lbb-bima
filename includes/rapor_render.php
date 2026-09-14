@@ -265,7 +265,7 @@ function rapor_render_body(array $args): string
                             <?php endif; ?>
                           </td>
                         <?php endif; ?>
-                        <td class="rapor-remarks-cell"><?= esc($note ?? '—') ?></td>
+                        <td><div class="rapor-remarks-cell"><?= esc($note ?? '—') ?></div></td>
                         <td style="text-align:center"><strong><?= $overall !== null ? esc($pred['grade']) : '—' ?></strong></td>
                       </tr>
                     <?php endforeach; ?>
