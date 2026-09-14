@@ -42,8 +42,8 @@ if (!$student || !$isMember) {
 }
 
 $school = $pdo->query("SELECT * FROM school_profile WHERE id = 1")->fetch() ?: [];
-$tpl    = report_template_for($rombel['jenjang']);
-$sigs   = report_signatures_for($rombel['jenjang'], (int)$rombel['id']);
+$tpl    = report_template_for(report_jenjang_key($rombel));
+$sigs   = report_signatures_for(report_jenjang_key($rombel), (int)$rombel['id']);
 
 audit('rapor_pdf_export', 'student:' . $sid, ['rombel_id' => $rid, 'sem' => $sc['semester'], 'period' => $sc['period']]);
 
