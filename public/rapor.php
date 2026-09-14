@@ -302,7 +302,7 @@ require __DIR__ . '/../includes/header.php';
     'general_eval' => function() use ($generalRow, $student) { ?>
       <div class="rapor-section">
         <h3>General Description / Narrative</h3>
-        <div style="border:1px solid #444; padding:10px; min-height:60px; font-size:12px; white-space:pre-wrap"><?= esc($generalRow[(int)$student['id']] ?? '—') ?></div>
+        <div class="rapor-note-box"><?= esc($generalRow[(int)$student['id']] ?? '—') ?></div>
       </div>
     <?php },
     'signatures' => function() use ($sigs, $school, $tpl) {
