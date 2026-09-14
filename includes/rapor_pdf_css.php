@@ -107,6 +107,10 @@ table.t-print tr { page-break-inside: avoid; }
 .rapor-empty-note { font-size: 10.5px; color: #6b7280; }
 .rapor-cat-row { background: #eef2ff; font-weight: bold; }
 .rapor-total-row { background: #fffbeb; font-weight: bold; }
+.rapor-remarks-cell {
+  text-align: justify;
+  text-justify: inter-word;
+}
 .rapor-foot-note { margin-top: 6px; font-size: 9.5px; color: #475569; }
 .rapor-kkm-legend { margin-top: 6px; font-size: 9.5px; }
 .kkm-pill {
