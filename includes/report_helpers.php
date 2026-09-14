@@ -243,6 +243,29 @@ function rank_paralel(string $jenjang, int $tingkat, int $yearId, string $semest
 
 /* ---------- Report templates & signatures ---------- */
 
+/**
+ * Resolve the jenjang "key" used to look up report_templates /
+ * report_signatures for a given rombel.
+ *
+ * PG (Kelompok Bermain) tidak punya nilai enum jenjang sendiri di tabel
+ * akademik inti (rombel/students/subjects/kkm_settings dst) — rombel PG
+ * disimpan dengan jenjang='TK' dan tingkat=0 (TK A/B memakai tingkat 1/2),
+ * supaya seluruh logika mapel/KKM/penilaian TK tetap berlaku apa adanya.
+ *
+ * Namun untuk KEBUTUHAN TAMPILAN RAPOR (kop/footer, urutan section, tanda
+ * tangan) sekolah ingin PG dan TK punya pengaturan terpisah. Fungsi ini
+ * yang membedakan keduanya: rombel tingkat=0 memakai key 'PG', sisanya
+ * memakai jenjang aslinya apa adanya.
+ */
+function report_jenjang_key(array $rombel): string
+{
+    $jenjang = (string)($rombel['jenjang'] ?? '');
+    if ($jenjang === 'TK' && (int)($rombel['tingkat'] ?? -1) === 0) {
+        return 'PG';
+    }
+    return $jenjang;
+}
+
 function report_template_for(string $jenjang): array
 {
     $yearId = active_scope()['year_id'];

@@ -41,11 +41,11 @@ if ($sid) {
 }
 
 $school = $pdo->query("SELECT * FROM school_profile WHERE id = 1")->fetch() ?: [];
-$tpl    = $rombel ? report_template_for($rombel['jenjang']) : null;
+$tpl    = $rombel ? report_template_for(report_jenjang_key($rombel)) : null;
 $resolved = rapor_layout_resolve($tpl);
 $layout   = $resolved['order'];
 $hiddenSet = $resolved['hidden'];
-$sigs   = $rombel ? report_signatures_for($rombel['jenjang'], $rid) : [];
+$sigs   = $rombel ? report_signatures_for(report_jenjang_key($rombel), $rid) : [];
 
 $page_title = 'Student Report';
 require __DIR__ . '/../includes/header.php';

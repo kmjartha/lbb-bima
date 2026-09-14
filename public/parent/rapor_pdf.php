@@ -41,8 +41,8 @@ foreach (parent_available_years((int)$student['id']) as $y) {
 
 $pdo    = db();
 $school = $pdo->query("SELECT * FROM school_profile WHERE id = 1")->fetch() ?: [];
-$tpl    = report_template_for($rombel['jenjang']);
-$sigs   = report_signatures_for($rombel['jenjang'], (int)$rombel['id']);
+$tpl    = report_template_for(report_jenjang_key($rombel));
+$sigs   = report_signatures_for(report_jenjang_key($rombel), (int)$rombel['id']);
 
 audit('parent_rapor_pdf_export', 'student:' . $student['id'], ['sem' => $sem, 'pk' => $pk, 'year_id' => $yearId]);
 

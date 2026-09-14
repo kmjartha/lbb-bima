@@ -38,8 +38,8 @@ include __DIR__ . '/_layout.php';
 
 $pdo  = db();
 $school = $pdo->query("SELECT * FROM school_profile WHERE id = 1")->fetch() ?: [];
-$tpl    = $rombel ? report_template_for($rombel['jenjang']) : null;
-$sigs   = $rombel ? report_signatures_for($rombel['jenjang'], (int)$rombel['id']) : [];
+$tpl    = $rombel ? report_template_for(report_jenjang_key($rombel)) : null;
+$sigs   = $rombel ? report_signatures_for(report_jenjang_key($rombel), (int)$rombel['id']) : [];
 ?>
 
 <?php if (count($availableYears) > 1): ?>
