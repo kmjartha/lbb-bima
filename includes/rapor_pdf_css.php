@@ -108,6 +108,7 @@ table.t-print tr { page-break-inside: avoid; }
 .rapor-cat-row { background: #eef2ff; font-weight: bold; }
 .rapor-total-row { background: #fffbeb; font-weight: bold; }
 .rapor-remarks-cell {
+  display: block;
   text-align: justify;
   text-justify: inter-word;
 }
