@@ -119,6 +119,45 @@ function client_ip(): string
 
 /* ---------- Audit ---------- */
 
+/**
+ * Turn a raw PDO/MySQL exception into a message a non-technical user can
+ * actually act on, instead of leaking a raw SQLSTATE string like
+ * "SQLSTATE[01000]: Warning: 1265 Data truncated for column 'kategori' at
+ * row 1" straight onto the screen. The full technical message is still
+ * logged via error_log() so nothing is lost for debugging. Shared across
+ * any page that saves to the DB and wants a friendly $err message instead
+ * of $e->getMessage().
+ */
+function friendly_db_error(PDOException $e): string
+{
+    $raw = $e->getMessage();
+    error_log('[db] ' . $raw);
+
+    if (stripos($raw, 'Data truncated') !== false) {
+        if (stripos($raw, "'kategori'") !== false) {
+            return 'Kategori pada salah satu subjek penilaian tidak dikenali oleh database. '
+                 . 'Silakan buka subjek penilaian terkait dan pilih ulang kategorinya, atau hubungi admin sistem.';
+        }
+        if (stripos($raw, "'ranah'") !== false) {
+            return 'Ranah yang dipilih tidak dikenali oleh sistem. Silakan muat ulang halaman lalu coba lagi.';
+        }
+        if (stripos($raw, "'semester'") !== false) {
+            return 'Semester yang dikirim tidak valid. Silakan muat ulang halaman lalu coba lagi.';
+        }
+        return 'Salah satu isian tidak sesuai format/pilihan yang diizinkan sistem. Silakan periksa kembali data yang dimasukkan.';
+    }
+
+    if (stripos($raw, 'Duplicate entry') !== false) {
+        return 'Data yang sama sudah ada sebelumnya sehingga tidak bisa disimpan lagi.';
+    }
+
+    if (stripos($raw, 'foreign key constraint') !== false) {
+        return 'Data ini masih terhubung dengan data lain (misalnya nilai yang sudah pernah diinput), sehingga tidak bisa dihapus/diubah begitu saja.';
+    }
+
+    return 'Terjadi masalah teknis saat menyimpan data ke database. Silakan coba lagi, atau hubungi admin sistem jika masalah berlanjut.';
+}
+
 function audit(string $action, ?string $target = null, array $meta = []): void
 {
     try {

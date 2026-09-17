@@ -39,7 +39,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $rid       = (int)($_POST['rombel_id'] ?? 0);
             $sid       = (int)($_POST['subject_id'] ?? 0);
             $semester  = req_str($_POST, 'semester', 6);
-            $kode      = opt_str($_POST, 'kode', 20);
+            $kode      = req_str($_POST, 'kode', 20);
             $judul     = req_str($_POST, 'judul', 160);
             
             // SPK: ranah_list selalu mencakup semua 3 ranah (Sikap, Pengetahuan, Keterampilan)
@@ -86,6 +86,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if (!$stmt->fetchColumn()) {
                         throw new RuntimeException('Anda tidak memiliki akses untuk membuat/mengedit subjek penilaian untuk mapel pilihan ini.');
                     }
+                }
+            }
+
+            // Kode topik (Subjek Penilaian) kini wajib diisi (lihat req_str di
+            // atas) dan tidak boleh dobel dalam ruang lingkup yang sama
+            // (rombel + mapel/subject + semester). Baris yang sudah
+            // soft-delete (deleted_at) tidak dihitung, dan saat mode edit,
+            // baris topik itu sendiri dikecualikan dari pengecekan. Data
+            // lama yang dibuat sebelum aturan ini (kode masih NULL) tetap
+            // tersimpan apa adanya -- pengecekan ini hanya menjaga input baru.
+            if ($kode !== null) {
+                $chkKode = $pdo->prepare(
+                    "SELECT 1 FROM subject_topics
+                     WHERE rombel_id = :r AND subject_id = :s AND semester = :sem
+                       AND kode = :k AND deleted_at IS NULL"
+                    . ($id ? " AND id != :id" : "")
+                );
+                $chkKodeParams = ['r' => $rid, 's' => $sid, 'sem' => $semester, 'k' => $kode];
+                if ($id) {
+                    $chkKodeParams['id'] = $id;
+                }
+                $chkKode->execute($chkKodeParams);
+                if ($chkKode->fetchColumn()) {
+                    throw new RuntimeException(
+                        'Kode "' . $kode . '" sudah dipakai oleh subjek penilaian lain di mapel & rombel ini pada semester yang sama. Gunakan kode yang berbeda.'
+                    );
                 }
             }
 
@@ -223,7 +249,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'j'   => $topic['judul'],
                     'rn'  => $topic['ranah'],
                     'rl'  => $topic['ranah_list'],
-                    'kat' => $topic['kategori'],
+                    'kat' => elective_sanitize_kategori($topic['kategori']),
                     'b'   => $topic['bobot'],
                     'd'   => $topic['deskripsi'],
                     'u'   => $me['id']
@@ -245,7 +271,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             flash('success', $msg);
             redirect('admin/subject_topics.php?rombel_id=' . $sourceRid . '&subject_id=' . $sourceSid);
         }
-    } catch (Throwable $e) { $err = $e->getMessage(); }
+    } catch (Throwable $e) {
+        $err = ($e instanceof PDOException) ? friendly_db_error($e) : $e->getMessage();
+    }
 }
 
 if (in_array($me['role'], ['guru','kepsek'], true)) {
@@ -411,7 +439,7 @@ require __DIR__ . '/../../includes/header.php';
         <input type="hidden" name="subject_id" value="<?= (int)$subjectId ?>">
         <input type="hidden" name="semester" value="<?= esc($sc['semester']) ?>">
         <div class="row">
-          <div class="field" style="flex:0 0 110px"><label class="label">Kode</label><input class="input" name="kode" placeholder="T1, U2" value="<?= $editTopic ? esc($editTopic['kode'] ?? '') : '' ?>"></div>
+          <div class="field" style="flex:0 0 110px"><label class="label">Kode *</label><input class="input" name="kode" required placeholder="T1, U2" value="<?= $editTopic ? esc($editTopic['kode'] ?? '') : '' ?>"></div>
           <div class="field"><label class="label">Judul *</label><input class="input" name="judul" required placeholder="Bab 1 — Bilangan Bulat" value="<?= $editTopic ? esc($editTopic['judul']) : '' ?>"></div>
         </div>
         <div class="row">
