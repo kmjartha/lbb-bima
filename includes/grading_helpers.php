@@ -13,6 +13,22 @@ require_once __DIR__ . '/db.php';
 require_once __DIR__ . '/scope.php';
 require_once __DIR__ . '/attendance_helpers.php';
 
+/**
+ * A small number of legacy `subject_topics` rows in production have an
+ * invalid/blank `kategori` (an empty string left over from data that
+ * predates this ENUM's current validation, or from a prior import). The
+ * `kategori` column is a MySQL ENUM, so re-inserting an invalid value
+ * elsewhere (e.g. when cloning/copying a topic) fails with
+ * "SQLSTATE[01000]: Warning: 1265 Data truncated for column 'kategori'"
+ * under strict SQL mode. This coerces any value outside the known set to
+ * the safe 'lainnya' category instead of copying the bad value forward.
+ */
+function elective_sanitize_kategori(?string $kategori): string
+{
+    $valid = ['tugas', 'ulangan', 'proyek', 'praktek', 'portofolio', 'produk', 'lainnya'];
+    return in_array($kategori, $valid, true) ? $kategori : 'lainnya';
+}
+
 /** Three ranah definitions used everywhere in Stage 5+. */
 function ranah_defs(): array
 {

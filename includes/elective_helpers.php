@@ -281,3 +281,182 @@ function elective_class_archive_subject(int $electiveClassId): void
             ->execute(['id' => (int)$subjectId]);
     }
 }
+
+/**
+ * Whether a student already has ANY recorded grade data (grades_daily,
+ * grade_descriptions, or final_grades) tied to a given subject/semester.
+ * Used to decide whether the same-semester "pindah sub-kelas" confirmation
+ * popup needs to appear at all -- if there's nothing to lose, there's
+ * nothing to ask the admin/wali about.
+ */
+function elective_student_has_grades(int $studentId, int $subjectId, string $semester): bool
+{
+    $pdo = db();
+    $checks = [
+        "SELECT 1 FROM grades_daily WHERE subject_id = :s AND student_id = :st AND semester = :sem LIMIT 1",
+        "SELECT 1 FROM grade_descriptions WHERE subject_id = :s AND student_id = :st AND semester = :sem LIMIT 1",
+        "SELECT 1 FROM final_grades WHERE subject_id = :s AND student_id = :st AND semester = :sem LIMIT 1",
+    ];
+    foreach ($checks as $sql) {
+        $st = $pdo->prepare($sql);
+        $st->execute(['s' => $subjectId, 'st' => $studentId, 'sem' => $semester]);
+        if ($st->fetchColumn()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Move one student's already-recorded grade rows (and the specific
+ * subject_topics/"Subjek Penilaian" entries those rows reference) from one
+ * elective option's shadow subject to another, for one semester -- used
+ * when a student is reassigned to a different sub-kelas of the SAME mapel
+ * pilihan WITHIN the same semester (e.g. Guitar -> Gamelan, both still
+ * semester ganjil).
+ *
+ * Intent: the value entered under the old sub-kelas should keep following
+ * the student into the new sub-kelas for that semester, instead of becoming
+ * invisible (student drops off the old roster, new roster starts empty).
+ *
+ * This must NOT be called for a cross-semester move -- there, each semester
+ * already has its own elective_assignments row, so the previous semester's
+ * grades stay correctly attached to the previous subject on their own.
+ *
+ * Conflict rule (when the destination subject already has a row for the
+ * same key, e.g. the student was previously moved back and forth within
+ * the same semester): the source (old sub-kelas) row wins and overwrites
+ * the destination row, then the source row is removed so it isn't
+ * duplicated. If the destination has no existing row, the source row is
+ * simply re-pointed to the new subject_id (id/timestamps preserved).
+ */
+function elective_migrate_student_grades(int $studentId, int $oldSubjectId, int $newSubjectId, string $semester): void
+{
+    if ($oldSubjectId === $newSubjectId) {
+        return;
+    }
+    $pdo = db();
+
+    // grades_daily rows carry a topic_id into subject_topics, which is itself
+    // scoped per (rombel_id, subject_id, semester) -- so simply re-pointing
+    // subject_id would leave topic_id referencing a topic that belongs to
+    // the OLD subject, an invalid combination that also makes the row
+    // disappear from the new sub-kelas's topic dropdown. So for every
+    // distinct topic actually used by this student's old-subject rows,
+    // resolve (or clone) an equivalent topic under the new subject first --
+    // reusing one with the same judul/rombel/semester if it already exists,
+    // otherwise cloning the topic definition into the new subject -- then
+    // move the grade rows over pointing at that resolved topic.
+    $topicRows = $pdo->prepare(
+        "SELECT DISTINCT st.id, st.rombel_id, st.kode, st.judul, st.ranah, st.kategori,
+                st.bobot, st.deskripsi, st.ranah_list, st.created_by
+           FROM grades_daily gd
+           JOIN subject_topics st ON st.id = gd.topic_id
+          WHERE gd.subject_id = :old AND gd.student_id = :s AND gd.semester = :sem"
+    );
+    $topicRows->execute(['old' => $oldSubjectId, 's' => $studentId, 'sem' => $semester]);
+
+    foreach ($topicRows->fetchAll() as $t) {
+        $find = $pdo->prepare(
+            "SELECT id FROM subject_topics
+             WHERE subject_id = :new AND rombel_id = :r AND semester = :sem
+               AND judul = :judul AND deleted_at IS NULL"
+        );
+        $find->execute(['new' => $newSubjectId, 'r' => $t['rombel_id'], 'sem' => $semester, 'judul' => $t['judul']]);
+        $newTopicId = $find->fetchColumn();
+
+        if (!$newTopicId) {
+            $pdo->prepare(
+                "INSERT INTO subject_topics
+                    (rombel_id, subject_id, semester, kode, judul, ranah, kategori, bobot, deskripsi, ranah_list, created_by)
+                 VALUES (:r, :s, :sem, :k, :j, :ra, :kat, :b, :d, :rl, :cb)"
+            )->execute([
+                'r' => $t['rombel_id'], 's' => $newSubjectId, 'sem' => $semester, 'k' => $t['kode'],
+                'j' => $t['judul'], 'ra' => $t['ranah'], 'kat' => elective_sanitize_kategori($t['kategori']), 'b' => $t['bobot'],
+                'd' => $t['deskripsi'], 'rl' => $t['ranah_list'], 'cb' => $t['created_by'],
+            ]);
+            $newTopicId = (int)$pdo->lastInsertId();
+        }
+
+        // Move only this student's rows tied to this specific old topic,
+        // re-pointing both subject_id and topic_id together.
+        $pdo->prepare(
+            "UPDATE grades_daily SET subject_id = :new, topic_id = :ntid
+             WHERE subject_id = :old AND topic_id = :otid AND student_id = :s AND semester = :sem"
+        )->execute([
+            'new' => $newSubjectId, 'ntid' => $newTopicId,
+            'old' => $oldSubjectId, 'otid' => (int)$t['id'], 's' => $studentId, 'sem' => $semester,
+        ]);
+    }
+
+    // Any leftover rows with no topic_id (topic optional/NULL) can simply be
+    // re-pointed to the new subject -- no topic mismatch possible for them.
+    $pdo->prepare(
+        "UPDATE grades_daily SET subject_id = :new
+         WHERE subject_id = :old AND topic_id IS NULL AND student_id = :s AND semester = :sem"
+    )->execute(['new' => $newSubjectId, 'old' => $oldSubjectId, 's' => $studentId, 'sem' => $semester]);
+
+    // grade_descriptions (TK mode) — unique per (rombel, subject, student,
+    // semester, period_bucket, ranah), so merge row-by-row.
+    $st = $pdo->prepare(
+        "SELECT * FROM grade_descriptions WHERE subject_id = :old AND student_id = :s AND semester = :sem"
+    );
+    $st->execute(['old' => $oldSubjectId, 's' => $studentId, 'sem' => $semester]);
+    foreach ($st->fetchAll() as $r) {
+        $dest = $pdo->prepare(
+            "SELECT id FROM grade_descriptions
+             WHERE rombel_id = :r AND subject_id = :new AND student_id = :s
+               AND semester = :sem AND period_bucket = :pb AND ranah = :ra"
+        );
+        $dest->execute([
+            'r' => $r['rombel_id'], 'new' => $newSubjectId, 's' => $studentId,
+            'sem' => $semester, 'pb' => $r['period_bucket'], 'ra' => $r['ranah'],
+        ]);
+        $destId = $dest->fetchColumn();
+        if ($destId) {
+            $pdo->prepare("UPDATE grade_descriptions SET deskripsi = :d WHERE id = :id")
+                ->execute(['d' => $r['deskripsi'], 'id' => $destId]);
+            $pdo->prepare("DELETE FROM grade_descriptions WHERE id = :id")->execute(['id' => $r['id']]);
+        } else {
+            $pdo->prepare("UPDATE grade_descriptions SET subject_id = :new WHERE id = :id")
+                ->execute(['new' => $newSubjectId, 'id' => $r['id']]);
+        }
+    }
+
+    // final_grades — unique per (rombel, subject, student, semester,
+    // period_kind), so merge row-by-row; source overwrites destination.
+    $st = $pdo->prepare(
+        "SELECT * FROM final_grades WHERE subject_id = :old AND student_id = :s AND semester = :sem"
+    );
+    $st->execute(['old' => $oldSubjectId, 's' => $studentId, 'sem' => $semester]);
+    foreach ($st->fetchAll() as $r) {
+        $dest = $pdo->prepare(
+            "SELECT id FROM final_grades
+             WHERE rombel_id = :r AND subject_id = :new AND student_id = :s
+               AND semester = :sem AND period_kind = :pk"
+        );
+        $dest->execute([
+            'r' => $r['rombel_id'], 'new' => $newSubjectId, 's' => $studentId,
+            'sem' => $semester, 'pk' => $r['period_kind'],
+        ]);
+        $destId = $dest->fetchColumn();
+        if ($destId) {
+            $pdo->prepare(
+                "UPDATE final_grades SET
+                    nilai_sikap = :ns, nilai_pengetahuan = :np, nilai_keterampilan = :nk,
+                    catatan_guru = :cg, status = :status, submitted_by = :sb,
+                    reviewed_by = :rb, reviewed_at = :rat, image_path = :img, updated_at = NOW()
+                 WHERE id = :id"
+            )->execute([
+                'ns' => $r['nilai_sikap'], 'np' => $r['nilai_pengetahuan'], 'nk' => $r['nilai_keterampilan'],
+                'cg' => $r['catatan_guru'], 'status' => $r['status'], 'sb' => $r['submitted_by'],
+                'rb' => $r['reviewed_by'], 'rat' => $r['reviewed_at'], 'img' => $r['image_path'],
+                'id' => $destId,
+            ]);
+            $pdo->prepare("DELETE FROM final_grades WHERE id = :id")->execute(['id' => $r['id']]);
+        } else {
+            $pdo->prepare("UPDATE final_grades SET subject_id = :new WHERE id = :id")
+                ->execute(['new' => $newSubjectId, 'id' => $r['id']]);
+        }
+    }
+}
