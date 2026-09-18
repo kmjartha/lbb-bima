@@ -255,7 +255,9 @@ function parent_attendance_log(int $studentId, int $rombelId, string $semester, 
 
 /**
  * Final-grades rows for the student in the (rombel, sem, period). Only
- * returned when status = 'published' (parent gating).
+ * returned when status = 'approved' (parent gating). 'published' is kept
+ * in the IN(...) for backward compatibility with any old rows that were
+ * never migrated — see includes/parent_helpers.PATCH.md.
  */
 function parent_published_grades(int $studentId, int $rombelId, string $semester, string $period): array
 {
@@ -266,7 +268,7 @@ function parent_published_grades(int $studentId, int $rombelId, string $semester
            LEFT JOIN subject_categories c ON c.id = s.category_id
           WHERE fg.student_id=:st AND fg.rombel_id=:r
             AND fg.semester=:sem AND fg.period_kind=:p
-            AND fg.status='published'
+            AND fg.status IN ('approved','published')
           ORDER BY c.nama IS NULL, c.nama, s.nama"
     );
     $st->execute(['st'=>$studentId,'r'=>$rombelId,'sem'=>$semester,'p'=>$period]);
