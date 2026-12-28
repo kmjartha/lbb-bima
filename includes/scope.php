@@ -49,10 +49,42 @@ function active_semester(): string
     return in_array($s, ['ganjil','genap'], true) ? $s : 'ganjil';
 }
 
+/**
+ * Tentukan periode default saat website pertama kali dibuka:
+ * Jika tanggal hari ini sudah melewati pts_end -> otomatis 'PAS', selain itu 'PTS'.
+ */
+function default_period_for_scope(int $yearId, string $semester): string
+{
+    if ($yearId <= 0 || !in_array($semester, ['ganjil', 'genap'], true)) {
+        return 'PTS';
+    }
+    try {
+        $stmt = db()->prepare(
+            "SELECT pts_end FROM academic_period_ranges
+             WHERE academic_year_id = :y AND semester = :sem"
+        );
+        $stmt->execute(['y' => $yearId, 'sem' => $semester]);
+        $ptsEnd = $stmt->fetchColumn();
+        if ($ptsEnd && date('Y-m-d') > (string)$ptsEnd) {
+            return 'PAS';
+        }
+    } catch (Throwable $e) {
+        // Fallback aman jika tabel belum dibuat
+    }
+    return 'PTS';
+}
+
 function active_period(): string
 {
-    $p = $_SESSION['scope']['period'] ?? 'PTS';
-    return in_array($p, ['PTS','PAS'], true) ? $p : 'PTS';
+    $p = $_SESSION['scope']['period'] ?? null;
+    if (in_array($p, ['PTS', 'PAS'], true)) {
+        return $p;
+    }
+
+    $y = active_year();
+    $default = default_period_for_scope((int)$y['id'], active_semester());
+    $_SESSION['scope']['period'] = $default;
+    return $default;
 }
 
 function active_scope(): array
@@ -143,6 +175,13 @@ function set_scope(?int $yearId, ?string $semester, ?string $period): void
         }
     }
 
-    $_SESSION['scope']['semester'] = in_array($semester, ['ganjil','genap'], true) ? $semester : ($_SESSION['scope']['semester'] ?? 'ganjil');
-    $_SESSION['scope']['period']   = in_array($period,   ['PTS','PAS'], true)      ? $period   : ($_SESSION['scope']['period']   ?? 'PTS');
+    $newSem = in_array($semester, ['ganjil','genap'], true) ? $semester : ($_SESSION['scope']['semester'] ?? 'ganjil');
+    $_SESSION['scope']['semester'] = $newSem;
+
+    if (in_array($period, ['PTS', 'PAS'], true)) {
+        $_SESSION['scope']['period'] = $period;
+    } else {
+        $y = active_year();
+        $_SESSION['scope']['period'] = default_period_for_scope((int)$y['id'], $newSem);
+    }
 }

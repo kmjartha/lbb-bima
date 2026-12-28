@@ -8,7 +8,8 @@ require_once __DIR__ . '/../../includes/permissions.php';
 $me = require_view('subject_topics');
 
 $pdo = db();
-$sc = active_scope();
+$sc  = active_scope();
+$activePeriod = ($sc['period'] ?? 'PTS') === 'PAS' ? 'PAS' : 'PTS';
 $err = null;
 
 $rombelId  = int_or_null($_GET['rombel_id']  ?? null);
@@ -24,7 +25,7 @@ if ($editId) {
         $rombelId = (int)$editTopic['rombel_id'];
         $subjectId = (int)$editTopic['subject_id'];
     } elseif ($editTopic && ((int)$editTopic['rombel_id'] !== $rombelId || (int)$editTopic['subject_id'] !== $subjectId)) {
-        $editTopic = null; // mismatch, don't allow edit
+        $editTopic = null;
     }
 }
 
@@ -34,6 +35,80 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         require_edit('subject_topics');
         $op = (string)($_POST['op'] ?? '');
 
+        if ($op === 'save_meetings') {
+            $rid      = (int)($_POST['rombel_id'] ?? 0);
+            $sid      = (int)($_POST['subject_id'] ?? 0);
+            $semester = req_str($_POST, 'semester', 6);
+            $period   = strtoupper((string)($_POST['period'] ?? $activePeriod));
+            if (!in_array($period, ['PTS', 'PAS'], true)) throw new RuntimeException('Periode invalid.');
+            if (!in_array($semester, ['ganjil', 'genap'], true)) throw new RuntimeException('Semester invalid.');
+            if (!$rid || !$sid) throw new RuntimeException('Rombel & mapel wajib.');
+
+            // Validasi nilai minimal 5 untuk periode aktif
+            $rawVal = $period === 'PTS' ? ($_POST['pertemuan_pts'] ?? null) : ($_POST['pertemuan_pas'] ?? null);
+            $val    = int_or_null($rawVal);
+            if ($val === null || $val < 5) {
+                throw new RuntimeException('Jumlah pertemuan efektif ' . $period . ' wajib diisi dan tidak boleh kurang dari 5.');
+            }
+
+            if (in_array($me['role'], ['guru','kepsek'], true)) {
+                $subjChk = $pdo->prepare("SELECT elective_class_id FROM subjects WHERE id=:s AND deleted_at IS NULL");
+                $subjChk->execute(['s'=>$sid]);
+                $electiveClassId = $subjChk->fetchColumn();
+
+                if ($electiveClassId === null) {
+                    $stmt = $pdo->prepare(
+                        "SELECT 1 FROM rombel_subject_teachers rst
+                         JOIN teachers t ON t.id = rst.teacher_id
+                         WHERE rst.rombel_id = :r
+                           AND rst.subject_id = :s
+                           AND t.user_id = :u
+                           AND (rst.semester IS NULL OR rst.semester = :sem)"
+                    );
+                    $stmt->execute(['r'=>$rid,'s'=>$sid,'u'=>$me['id'],'sem'=>$semester]);
+                    if (!$stmt->fetchColumn()) {
+                        throw new RuntimeException('Anda tidak memiliki akses untuk mengatur pertemuan efektif mapel ini.');
+                    }
+                } else {
+                    $stmt = $pdo->prepare(
+                        "SELECT 1 FROM elective_classes ec
+                         JOIN elective_rombels er ON er.elective_id = ec.elective_id
+                         WHERE ec.id = :ec AND er.rombel_id = :r"
+                    );
+                    $stmt->execute(['ec'=>$electiveClassId, 'r'=>$rid]);
+                    if (!$stmt->fetchColumn()) {
+                        throw new RuntimeException('Anda tidak memiliki akses untuk mengatur pertemuan efektif mapel pilihan ini.');
+                    }
+                }
+            }
+
+            // Pertahankan nilai periode lain agar tidak tertimpa NULL
+            $existingMeeting = effective_meetings_for($rid, $sid, $semester);
+            $pertemuanPts = $period === 'PTS' ? $val : $existingMeeting['pts'];
+            $pertemuanPas = $period === 'PAS' ? $val : $existingMeeting['pas'];
+
+            $pdo->prepare(
+                "INSERT INTO subject_effective_meetings
+                 (rombel_id, subject_id, semester, pertemuan_pts, pertemuan_pas, updated_by)
+                 VALUES (:r, :s, :sem, :p_pts, :p_pas, :u)
+                 ON DUPLICATE KEY UPDATE
+                   pertemuan_pts = VALUES(pertemuan_pts),
+                   pertemuan_pas = VALUES(pertemuan_pas),
+                   updated_by = VALUES(updated_by)"
+            )->execute([
+                'r'     => $rid,
+                's'     => $sid,
+                'sem'   => $semester,
+                'p_pts' => $pertemuanPts,
+                'p_pas' => $pertemuanPas,
+                'u'     => $me['id'],
+            ]);
+
+            audit('save_meetings', "rombel:$rid/subject:$sid/sem:$semester/period:$period", ['val' => $val]);
+            flash('success', "Jumlah pertemuan efektif $period disimpan ($val pertemuan).");
+            redirect('admin/subject_topics.php?rombel_id=' . $rid . '&subject_id=' . $sid);
+        }
+
         if ($op === 'save') {
             $id        = int_or_null($_POST['id'] ?? null);
             $rid       = (int)($_POST['rombel_id'] ?? 0);
@@ -41,12 +116,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $semester  = req_str($_POST, 'semester', 6);
             $kode      = req_str($_POST, 'kode', 20);
             $judul     = req_str($_POST, 'judul', 160);
-            
-            // SPK: ranah_list selalu mencakup semua 3 ranah (Sikap, Pengetahuan, Keterampilan)
+
+            // Guard backend: cegah simpan subjek jika pertemuan efektif periode aktif belum diisi / < 5
+            $chkMeetings = effective_meetings_for($rid, $sid, $semester);
+            $activeVal = $activePeriod === 'PTS' ? $chkMeetings['pts'] : $chkMeetings['pas'];
+            if ($activeVal === null || $activeVal < 5) {
+                throw new RuntimeException('Isi terlebih dahulu Pertemuan Efektif ' . $activePeriod . ' (minimal 5) sebelum menambahkan subjek penilaian.');
+            }
+
             $ranahList     = ['sikap', 'pengetahuan', 'keterampilan'];
             $ranahListJson = json_encode($ranahList);
-            $ranah         = 'sikap'; // legacy single-column compat
-            
+            $ranah         = 'sikap';
+
             $kategori  = req_str($_POST, 'kategori', 20);
             $bobot     = (float)($_POST['bobot'] ?? 1);
             $deskripsi = opt_str($_POST, 'deskripsi', 1000);
@@ -54,15 +135,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!in_array($kategori, ['tugas','ulangan','proyek','praktek','portofolio','produk','teori','lainnya'], true)) throw new RuntimeException('Kategori invalid.');
             if (!$rid || !$sid) throw new RuntimeException('Rombel & mapel wajib.');
 
-                // Guru & Kepsek (saat mengajar) hanya boleh menambah/edit subjek penilaian untuk mapel yang diampu di rombel ini.
             if (in_array($me['role'], ['guru','kepsek'], true)) {
-                // Check if it's a regular subject or shadow subject from elective
                 $subjChk = $pdo->prepare("SELECT elective_class_id FROM subjects WHERE id=:s AND deleted_at IS NULL");
                 $subjChk->execute(['s'=>$sid]);
                 $electiveClassId = $subjChk->fetchColumn();
-                
+
                 if ($electiveClassId === null) {
-                    // Regular subject - check rombel_subject_teachers
                     $stmt = $pdo->prepare(
                         "SELECT 1 FROM rombel_subject_teachers rst
                          JOIN teachers t ON t.id = rst.teacher_id
@@ -76,7 +154,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         throw new RuntimeException('Anda tidak memiliki akses untuk membuat/mengedit subjek penilaian untuk mapel ini.');
                     }
                 } else {
-                    // Shadow subject from elective - check if rombel is part of this elective
                     $stmt = $pdo->prepare(
                         "SELECT 1 FROM elective_classes ec
                          JOIN elective_rombels er ON er.elective_id = ec.elective_id
@@ -89,13 +166,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
-            // Kode topik (Subjek Penilaian) kini wajib diisi (lihat req_str di
-            // atas) dan tidak boleh dobel dalam ruang lingkup yang sama
-            // (rombel + mapel/subject + semester). Baris yang sudah
-            // soft-delete (deleted_at) tidak dihitung, dan saat mode edit,
-            // baris topik itu sendiri dikecualikan dari pengecekan. Data
-            // lama yang dibuat sebelum aturan ini (kode masih NULL) tetap
-            // tersimpan apa adanya -- pengecekan ini hanya menjaga input baru.
             if ($kode !== null) {
                 $chkKode = $pdo->prepare(
                     "SELECT 1 FROM subject_topics
@@ -104,9 +174,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     . ($id ? " AND id != :id" : "")
                 );
                 $chkKodeParams = ['r' => $rid, 's' => $sid, 'sem' => $semester, 'k' => $kode];
-                if ($id) {
-                    $chkKodeParams['id'] = $id;
-                }
+                if ($id) $chkKodeParams['id'] = $id;
                 $chkKode->execute($chkKodeParams);
                 if ($chkKode->fetchColumn()) {
                     throw new RuntimeException(
@@ -133,13 +201,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $rid = (int)($_POST['rombel_id'] ?? 0);
             $sid = (int)($_POST['subject_id'] ?? 0);
             if (in_array($me['role'], ['guru','kepsek'], true)) {
-                // Check if it's a regular subject or shadow subject from elective
                 $subjChk = $pdo->prepare("SELECT elective_class_id FROM subjects WHERE id=:s AND deleted_at IS NULL");
                 $subjChk->execute(['s'=>$sid]);
                 $electiveClassId = $subjChk->fetchColumn();
-                
+
                 if ($electiveClassId === null) {
-                    // Regular subject - check rombel_subject_teachers
                     $stmt = $pdo->prepare(
                         "SELECT 1 FROM rombel_subject_teachers rst
                          JOIN teachers t ON t.id = rst.teacher_id
@@ -153,7 +219,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         throw new RuntimeException('Anda tidak memiliki akses untuk menghapus topik di mapel ini.');
                     }
                 } else {
-                    // Shadow subject from elective
                     $stmt = $pdo->prepare(
                         "SELECT 1 FROM elective_classes ec
                          JOIN elective_rombels er ON er.elective_id = ec.elective_id
@@ -172,18 +237,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if ($op === 'copy_all') {
-            $sourceRid       = (int)($_POST['rombel_id'] ?? 0);
-            $sourceSid       = (int)($_POST['subject_id'] ?? 0);
-            $targetRid       = (int)($_POST['target_rombel_id'] ?? 0);
-            $targetSid       = (int)($_POST['target_subject_id'] ?? 0);
-            
+            $sourceRid = (int)($_POST['rombel_id'] ?? 0);
+            $sourceSid = (int)($_POST['subject_id'] ?? 0);
+            $targetRid = (int)($_POST['target_rombel_id'] ?? 0);
+            $targetSid = (int)($_POST['target_subject_id'] ?? 0);
+
             if (!$sourceRid || !$sourceSid || !$targetRid || !$targetSid) {
                 throw new RuntimeException('Data yang diperlukan tidak lengkap.');
             }
-            
-            // Permission check
+
             if (in_array($me['role'], ['guru','kepsek'], true)) {
-                // Check source access
                 $stmt = $pdo->prepare(
                     "SELECT 1 FROM rombel_subject_teachers rst
                      JOIN teachers t ON t.id = rst.teacher_id
@@ -196,51 +259,46 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!$stmt->fetchColumn()) {
                     throw new RuntimeException('Anda tidak memiliki akses untuk copy topik dari mapel ini.');
                 }
-                
-                // Check target access
+
                 $stmt->execute(['r'=>$targetRid,'s'=>$targetSid,'u'=>$me['id'],'sem'=>$sc['semester']]);
                 if (!$stmt->fetchColumn()) {
                     throw new RuntimeException('Anda tidak memiliki akses untuk copy topik ke mapel target.');
                 }
             }
-            
-            // Fetch all source topics for this rombel & subject & semester
+
             $stmtSrc = $pdo->prepare(
-                "SELECT * FROM subject_topics 
+                "SELECT * FROM subject_topics
                  WHERE rombel_id=:r AND subject_id=:s AND semester=:sem AND deleted_at IS NULL
                  ORDER BY kode, id"
             );
             $stmtSrc->execute(['r'=>$sourceRid, 's'=>$sourceSid, 'sem'=>$sc['semester']]);
             $sourceTopics = $stmtSrc->fetchAll();
-            
+
             if (!$sourceTopics) {
                 throw new RuntimeException('Tidak ada subjek penilaian untuk dicopy.');
             }
-            
-            // Prepare insert statement
+
             $insertStmt = $pdo->prepare(
-                "INSERT INTO subject_topics 
-                 (rombel_id, subject_id, semester, kode, judul, ranah, ranah_list, kategori, bobot, deskripsi, created_by) 
+                "INSERT INTO subject_topics
+                 (rombel_id, subject_id, semester, kode, judul, ranah, ranah_list, kategori, bobot, deskripsi, created_by)
                  VALUES (:r, :s, :sem, :k, :j, :rn, :rl, :kat, :b, :d, :u)"
             );
 
             $chkExists = $pdo->prepare(
-                "SELECT id FROM subject_topics 
+                "SELECT id FROM subject_topics
                  WHERE rombel_id=:r AND subject_id=:s AND kode=:k AND semester=:sem AND deleted_at IS NULL"
             );
-            
+
             $copiedCount = 0;
             $skippedCount = 0;
-            
+
             foreach ($sourceTopics as $topic) {
-                // Check if topic with same kode already exists in target
                 $chkExists->execute(['r'=>$targetRid,'s'=>$targetSid,'k'=>$topic['kode'],'sem'=>$topic['semester']]);
                 if ($chkExists->fetchColumn()) {
                     $skippedCount++;
-                    continue; // Skip this topic if already exists
+                    continue;
                 }
-                
-                // Insert new topic as copy
+
                 $insertStmt->execute([
                     'r'   => $targetRid,
                     's'   => $targetSid,
@@ -254,12 +312,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'd'   => $topic['deskripsi'],
                     'u'   => $me['id']
                 ]);
-                
+
                 $copiedCount++;
             }
-            
+
             audit('copy_all', 'topics: ' . $copiedCount . ' copied, ' . $skippedCount . ' skipped');
-            
+
             if ($copiedCount > 0) {
                 $msg = 'Berhasil dicopy: ' . $copiedCount . ' subjek penilaian';
                 if ($skippedCount > 0) {
@@ -277,14 +335,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 }
 
 if (in_array($me['role'], ['guru','kepsek'], true)) {
-    // Hanya ambil rombel di mana guru ini ditugaskan mengajar minimal 1 mapel
     $rombels = $pdo->prepare(
-        "SELECT DISTINCT r.id, r.jenjang, r.tingkat, r.nama 
+        "SELECT DISTINCT r.id, r.jenjang, r.tingkat, r.nama
          FROM rombel r
          JOIN rombel_subject_teachers rst ON rst.rombel_id = r.id
          JOIN teachers t ON t.id = rst.teacher_id
-         WHERE r.academic_year_id = :y 
-           AND r.deleted_at IS NULL 
+         WHERE r.academic_year_id = :y
+           AND r.deleted_at IS NULL
            AND t.user_id = :u
            AND (rst.semester IS NULL OR rst.semester = :sem)
          ORDER BY FIELD(r.jenjang,'SD','SMP','SMA'), r.tingkat, r.nama"
@@ -295,7 +352,6 @@ if (in_array($me['role'], ['guru','kepsek'], true)) {
         'sem' => $sc['semester']
     ]);
 } else {
-    // Admin / peran lain tetap bisa melihat semua rombel
     $rombels = $pdo->prepare(
         "SELECT id, jenjang, tingkat, nama FROM rombel
          WHERE academic_year_id=:y AND deleted_at IS NULL
@@ -306,79 +362,74 @@ if (in_array($me['role'], ['guru','kepsek'], true)) {
 $rombels = $rombels->fetchAll();
 
 $subjects = []; $current = null; $topics = [];
+$meetingSetting = ['pts' => null, 'pas' => null];
+$activeMeetingVal = null;
+$isMeetingReady = false;
+
 if ($rombelId) {
     $stmt = $pdo->prepare("SELECT * FROM rombel WHERE id=:id AND academic_year_id=:y AND deleted_at IS NULL");
     $stmt->execute(['id'=>$rombelId,'y'=>$sc['year_id']]); $current = $stmt->fetch();
     if ($current) {
-            if (in_array($me['role'], ['guru','kepsek'], true)) {
-                // Get teacher_id for the logged-in user
-                $tStmt = $pdo->prepare("SELECT id FROM teachers WHERE user_id=:u");
-                $tStmt->execute(['u'=>$me['id']]);
-                $tid = (int)($tStmt->fetchColumn() ?: 0);
-                
-                $results = [];
-                
-                // Get subjects from rombel_subject_teachers (regular subjects)
-                $s = $pdo->prepare(
-                    "SELECT DISTINCT s.id, s.kode, s.nama, e.kode AS elective_kode
-                     FROM subjects s
-                     JOIN rombel_subject_teachers rst ON rst.subject_id = s.id
-                     JOIN teachers t ON t.id = rst.teacher_id
-                     LEFT JOIN elective_classes ec ON ec.id = s.elective_class_id
-                     LEFT JOIN electives e ON e.id = ec.elective_id
-                     WHERE rst.rombel_id = :r
-                       AND t.user_id = :u
-                       AND (rst.semester IS NULL OR rst.semester = :sem)
-                       AND s.deleted_at IS NULL
-                       AND s.academic_year_id = :y"
-                );
-                $s->execute(['r'=>$rombelId,'u'=>$me['id'],'sem'=>$sc['semester'],'y'=>$sc['year_id']]);
-                $results = $s->fetchAll();
-                
-                // Get elective subjects that teacher is assigned to teach in this rombel
-                    $s = $pdo->prepare(
-                        "SELECT DISTINCT s.id, s.kode, s.nama, e.kode AS elective_kode
-                     FROM elective_rombels er
-                     JOIN elective_classes ec ON ec.elective_id = er.elective_id
-                     JOIN subjects s ON s.id = ec.subject_id
-                     JOIN electives e ON e.id = ec.elective_id
-                     JOIN rombel_subject_teachers rst ON rst.subject_id = s.id
-                     JOIN teachers t ON t.id = rst.teacher_id
-                     WHERE er.rombel_id = :r
-                       AND rst.rombel_id = er.rombel_id
-                       AND t.user_id = :u
-                       AND s.deleted_at IS NULL
-                       AND s.academic_year_id = :y
-                       AND ec.deleted_at IS NULL"
-                  );
-                $s->execute(['r'=>$rombelId, 'u'=>$me['id'], 'y'=>$sc['year_id']]);
-                $electives = $s->fetchAll();
-                
-                // Merge and sort
-                $results = array_merge($results, $electives);
-                usort($results, fn($a, $b) => strcmp($a['kode'] ?? '', $b['kode'] ?? ''));
-                
-                // Remove duplicates by id
-                $seen = [];
-                $subjects = [];
-                foreach ($results as $row) {
-                    if (!isset($seen[(int)$row['id']])) {
-                        $seen[(int)$row['id']] = true;
-                        $subjects[] = $row;
-                    }
+        if (in_array($me['role'], ['guru','kepsek'], true)) {
+            $results = [];
+
+            $s = $pdo->prepare(
+                "SELECT DISTINCT s.id, s.kode, s.nama, e.kode AS elective_kode
+                 FROM subjects s
+                 JOIN rombel_subject_teachers rst ON rst.subject_id = s.id
+                 JOIN teachers t ON t.id = rst.teacher_id
+                 LEFT JOIN elective_classes ec ON ec.id = s.elective_class_id
+                 LEFT JOIN electives e ON e.id = ec.elective_id
+                 WHERE rst.rombel_id = :r
+                   AND t.user_id = :u
+                   AND (rst.semester IS NULL OR rst.semester = :sem)
+                   AND s.deleted_at IS NULL
+                   AND s.academic_year_id = :y"
+            );
+            $s->execute(['r'=>$rombelId,'u'=>$me['id'],'sem'=>$sc['semester'],'y'=>$sc['year_id']]);
+            $results = $s->fetchAll();
+
+            $s = $pdo->prepare(
+                "SELECT DISTINCT s.id, s.kode, s.nama, e.kode AS elective_kode
+                 FROM elective_rombels er
+                 JOIN elective_classes ec ON ec.elective_id = er.elective_id
+                 JOIN subjects s ON s.id = ec.subject_id
+                 JOIN electives e ON e.id = ec.elective_id
+                 JOIN rombel_subject_teachers rst ON rst.subject_id = s.id
+                 JOIN teachers t ON t.id = rst.teacher_id
+                 WHERE er.rombel_id = :r
+                   AND rst.rombel_id = er.rombel_id
+                   AND t.user_id = :u
+                   AND s.deleted_at IS NULL
+                   AND s.academic_year_id = :y
+                   AND ec.deleted_at IS NULL"
+            );
+            $s->execute(['r'=>$rombelId, 'u'=>$me['id'], 'y'=>$sc['year_id']]);
+            $electives = $s->fetchAll();
+
+            $results = array_merge($results, $electives);
+            usort($results, fn($a, $b) => strcmp($a['kode'] ?? '', $b['kode'] ?? ''));
+
+            $seen = [];
+            $subjects = [];
+            foreach ($results as $row) {
+                if (!isset($seen[(int)$row['id']])) {
+                    $seen[(int)$row['id']] = true;
+                    $subjects[] = $row;
                 }
-            } else {
-                $s = $pdo->prepare(
-                    "SELECT DISTINCT s.id, s.kode, s.nama, e.kode AS elective_kode FROM subjects s
-                     JOIN subject_jenjang_map jm ON jm.subject_id=s.id
-                     LEFT JOIN elective_classes ec ON ec.id = s.elective_class_id
-                     LEFT JOIN electives e ON e.id = ec.elective_id
-                     WHERE jm.jenjang=:j AND s.deleted_at IS NULL AND s.academic_year_id = :y
-                     ORDER BY s.kode"
-                );
-                $s->execute(['j'=>$current['jenjang'], 'y'=>$sc['year_id']]);
-                $subjects = $s->fetchAll();
             }
+        } else {
+            $s = $pdo->prepare(
+                "SELECT DISTINCT s.id, s.kode, s.nama, e.kode AS elective_kode FROM subjects s
+                 JOIN subject_jenjang_map jm ON jm.subject_id=s.id
+                 LEFT JOIN elective_classes ec ON ec.id = s.elective_class_id
+                 LEFT JOIN electives e ON e.id = ec.elective_id
+                 WHERE jm.jenjang=:j AND s.deleted_at IS NULL AND s.academic_year_id = :y
+                 ORDER BY s.kode"
+            );
+            $s->execute(['j'=>$current['jenjang'], 'y'=>$sc['year_id']]);
+            $subjects = $s->fetchAll();
+        }
         if ($subjectId) {
             $t = $pdo->prepare(
                 "SELECT * FROM subject_topics
@@ -387,6 +438,10 @@ if ($rombelId) {
             );
             $t->execute(['r'=>$rombelId,'s'=>$subjectId,'sem'=>$sc['semester']]);
             $topics = $t->fetchAll();
+
+            $meetingSetting   = effective_meetings_for($rombelId, $subjectId, $sc['semester']);
+            $activeMeetingVal = $activePeriod === 'PTS' ? $meetingSetting['pts'] : $meetingSetting['pas'];
+            $isMeetingReady   = ($activeMeetingVal !== null && $activeMeetingVal >= 5);
         }
     }
 }
@@ -399,7 +454,7 @@ require __DIR__ . '/../../includes/header.php';
 <div class="card">
   <div class="card-header">
     <h3 class="card-title">Pilih Rombel &amp; Mapel</h3>
-    <span class="text-sm text-muted">TA <?= esc($sc['year']) ?> · Semester <?= esc(ucfirst($sc['semester'])) ?></span>
+    <span class="text-sm text-muted">TA <?= esc($sc['year']) ?> · Semester <?= esc(ucfirst($sc['semester'])) ?> · Periode <?= esc($activePeriod) ?></span>
   </div>
   <div class="card-body">
     <form method="get" class="row" style="align-items:end">
@@ -426,6 +481,48 @@ require __DIR__ . '/../../includes/header.php';
 </div>
 
 <?php if ($current && $subjectId): ?>
+<!-- Pengaturan Pertemuan Efektif: HANYA muncul sesuai periode aktif (PTS atau PAS) -->
+<div class="card mb-4 mt-4">
+  <div class="card-header">
+    <h3 class="card-title">Pengaturan Pertemuan Efektif (<?= esc($activePeriod) ?>)</h3>
+    <span class="text-sm text-muted">Minimal 5 pertemuan — diisi sebelum menambahkan subjek penilaian</span>
+  </div>
+  <div class="card-body">
+    <form method="post" class="row" style="align-items:flex-end; gap:.75rem; flex-wrap:wrap">
+      <?= csrf_field() ?>
+      <input type="hidden" name="op" value="save_meetings">
+      <input type="hidden" name="period" value="<?= esc($activePeriod) ?>">
+      <input type="hidden" name="rombel_id" value="<?= (int)$rombelId ?>">
+      <input type="hidden" name="subject_id" value="<?= (int)$subjectId ?>">
+      <input type="hidden" name="semester" value="<?= esc($sc['semester']) ?>">
+
+      <?php if ($activePeriod === 'PTS'): ?>
+        <div class="field" style="flex:1; min-width:220px; max-width:360px">
+          <label class="label">Pertemuan Efektif PTS * <span class="text-xs text-muted">(minimal 5)</span></label>
+          <input class="input" type="number" step="1" min="5" name="pertemuan_pts" placeholder="Contoh: 8" required
+                 value="<?= $meetingSetting['pts'] !== null ? esc((string)$meetingSetting['pts']) : '' ?>">
+        </div>
+      <?php else: ?>
+        <div class="field" style="flex:1; min-width:220px; max-width:360px">
+          <label class="label">Pertemuan Efektif PAS * <span class="text-xs text-muted">(minimal 5)</span></label>
+          <input class="input" type="number" step="1" min="5" name="pertemuan_pas" placeholder="Contoh: 10" required
+                 value="<?= $meetingSetting['pas'] !== null ? esc((string)$meetingSetting['pas']) : '' ?>">
+        </div>
+      <?php endif; ?>
+
+      <div class="field" style="flex:0 0 auto">
+        <button class="btn btn-primary" type="submit">Simpan Pertemuan <?= esc($activePeriod) ?></button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<?php if (!$isMeetingReady): ?>
+  <div class="alert alert-warning mt-4">
+    <strong>Pertemuan Efektif <?= esc($activePeriod) ?> belum diisi atau kurang dari 5.</strong><br>
+    Silakan isi dan simpan jumlah pertemuan efektif <?= esc($activePeriod) ?> (minimal 5) terlebih dahulu untuk menampilkan form dan daftar Subjek Penilaian.
+  </div>
+<?php else: ?>
 <div class="row">
   <div class="card" style="flex: 1; min-width: 320px">
     <div class="card-header"><h3 class="card-title"><?= $editTopic ? 'Edit Subjek Penilaian' : 'Tambah Subjek Penilaian' ?></h3></div>
@@ -513,7 +610,7 @@ require __DIR__ . '/../../includes/header.php';
         <input type="hidden" name="op" value="copy_all">
         <input type="hidden" name="rombel_id" id="copyAllSourceRombel">
         <input type="hidden" name="subject_id" id="copyAllSourceSubject">
-        
+
         <div class="field">
           <label class="label">Target Rombel *</label>
           <select class="select" id="copyAllTargetRombel" name="target_rombel_id" onchange="loadCopyAllTargetSubjects()" required>
@@ -523,14 +620,14 @@ require __DIR__ . '/../../includes/header.php';
             <?php endforeach; ?>
           </select>
         </div>
-        
+
         <div class="field">
           <label class="label">Target Mapel *</label>
           <select class="select" id="copyAllTargetSubject" name="target_subject_id" required>
             <option value="">— Pilih mapel target —</option>
           </select>
         </div>
-        
+
         <div style="margin-top:1.5rem; display:flex; gap:10px; justify-content:flex-end;">
           <button class="btn btn-ghost" type="button" onclick="closeCopyAllModal()">Batal</button>
           <button class="btn btn-primary" type="submit">Copy Semua</button>
@@ -571,8 +668,7 @@ function loadCopyAllTargetSubjects() {
     document.getElementById('copyAllTargetSubject').innerHTML = '<option value="">— Pilih mapel target —</option>';
     return;
   }
-  
-  // Fetch subjects for selected rombel via AJAX
+
   fetch('<?= esc(url('admin/subject_topics_api.php')) ?>', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -606,10 +702,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 });
 
-// Close modal on Escape key
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeCopyAllModal();
 });
 </script>
+<?php endif; ?>
 <?php endif; ?>
 <?php require __DIR__ . '/../../includes/footer.php'; ?>

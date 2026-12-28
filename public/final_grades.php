@@ -2,7 +2,7 @@
 /**
  * Stage 6 — Nilai Akhir PTS/PAS (input guru pengampu).
  * Workflow: draft → submitted → (approved | revised) → published.
- * Bulk autofill mengambil rata-rata berbobot dari grades_daily semester aktif.
+ * Bulk autofill & auto-sync menggunakan rumus pertemuan efektif PTS/PAS.
  * Mode TK: Otomatis sinkron rata-rata Bintang & Deskripsi.
  */
 declare(strict_types=1);
@@ -21,8 +21,6 @@ $pdo  = db();
 $sc   = active_scope();
 $err  = null;
 
-// Nilai Akhir PTS/PAS needs a combined scope for Kepsek: their whole jenjang
-// (oversight) UNION any rombel elsewhere they personally teach.
 $rombels = $user['role'] === 'kepsek' ? kepsek_combined_rombels($user) : accessible_rombel($user);
 $rid = int_or_null($_GET['rombel_id'] ?? null);
 $sid = int_or_null($_GET['subject_id'] ?? null);
@@ -33,18 +31,21 @@ $canWriteFinalGrades = false;
 $counts = ['draft'=>0,'submitted'=>0,'revised'=>0,'approved'=>0,'published'=>0];
 $isTK = false;
 $tkSyncData = [];
+$isExpired = is_period_expired((int)$sc['year_id'], $sc['semester'], $sc['period']);
+$meetingCheck = [
+    'configured' => false,
+    'complete'   => false,
+    'required'   => 0,
+    'filled'     => 0,
+    'start'      => null,
+    'end'        => null,
+    'message'    => 'Pilih rombel dan mata pelajaran terlebih dahulu.',
+];
 
 if ($rid) {
-    // Validate against the same combined scope used to build the dropdown,
-    // not the generic accessible_rombel()/assert_can_access_rombel().
     $rombel   = assert_rombel_in_list($rombels, $rid);
     $isTK     = (stripos($rombel['jenjang'] ?? '', 'TK') !== false) || (stripos($rombel['nama'] ?? '', 'TK') !== false);
 
-    // For Kepsek, a rombel outside their own jenjang is only visible here
-    // because they personally teach there — so only their taught subjects
-    // are shown/selectable for it. Rombel inside their jenjang keep the
-    // existing full oversight subject list. Write access is still further
-    // restricted below by user_teaches_subject_in_rombel() either way.
     $subjects = combined_scope_subjects_for_rombel($user, $rombel);
     if ($sid) {
         $validSubject = false;
@@ -59,15 +60,15 @@ if ($rid) {
         }
     }
     if (!$sid && $subjects) $sid = (int)$subjects[0]['id'];
-    
+
     if ($sid) {
         assert_can_access_subject_list($subjects, $sid);
-        // Kepsek's edit right on nilai akhir is additive (mengajar) and only applies to
-        // subjects he/she is personally assigned to teach in this rombel; for other
-        // roles this simply mirrors can_edit('final_grades').
         $canWriteFinalGrades = can_edit('final_grades', $user) && user_teaches_subject_in_rombel($user, $rid, $sid);
         $members  = rombel_members_for_subject($rid, $sid, $sc['semester']);
         $existing = final_grades_for($rid, $sid, $sc['semester'], $sc['period']);
+
+        // Cek kelengkapan pertemuan efektif PTS/PAS
+        $meetingCheck = check_meetings_completion($rid, $sid, $sc['semester'], $sc['period']);
 
         // Persiapkan data Bintang & Deskripsi khusus TK
         if ($isTK) {
@@ -96,7 +97,7 @@ if ($rid) {
                         $w = (float)($t['bobot'] ?? 1);
                         $sumB += (float)$rawTk[$msid][$tid]['avg_bintang'] * $w;
                         $sumW += $w;
-                        
+
                         $rawDesc = (string)($rawTk[$msid][$tid]['all_desc'] ?? '');
                         if (trim($rawDesc) !== '') {
                             $descs[] = trim($rawDesc);
@@ -112,8 +113,8 @@ if ($rid) {
             }
         }
 
-        // SPK / TK auto-sync saat halaman dimuat
-        if ($canWriteFinalGrades && !scope_is_locked() && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+        // SPK / TK auto-sync saat halaman dimuat (hanya jika belum lock & belum expired)
+        if ($canWriteFinalGrades && !scope_is_locked() && !$isExpired && $_SERVER['REQUEST_METHOD'] !== 'POST') {
             $autoCount = 0;
             foreach ($members as $m) {
                 $msid = (int)$m['id'];
@@ -124,7 +125,7 @@ if ($rid) {
                     if (!isset($tkSyncData[$msid])) continue;
                     $bintang = $tkSyncData[$msid]['bintang'];
                     $desc    = $tkSyncData[$msid]['desc'];
-                    
+
                     if ($cur && (float)($cur['nilai_sikap'] ?? -1) === (float)$bintang) continue;
 
                     final_grade_upsert([
@@ -139,7 +140,7 @@ if ($rid) {
                     ]);
                     $autoCount++;
                 } else {
-                    $w = weighted_average_ranah($rid, $sid, $msid, $sc['semester']);
+                    $w = calculate_period_average_ranah($rid, $sid, $msid, $sc['semester'], $sc['period']);
                     if ($w['sikap'] === null && $w['pengetahuan'] === null && $w['keterampilan'] === null) continue;
 
                     if ($cur
@@ -174,6 +175,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $rombel && $sid) {
         csrf_check();
         if (!can_edit('final_grades')) throw new RuntimeException('Anda hanya memiliki akses lihat untuk fitur ini.');
         if (!$canWriteFinalGrades) throw new RuntimeException('Anda tidak mengajar mapel ini di rombel tersebut; gunakan halaman Verifikasi Nilai untuk meninjau.');
+        if (scope_is_locked()) throw new RuntimeException('Semester terkunci, tidak bisa menyimpan/mengajukan.');
+        if ($isExpired) throw new RuntimeException('Periode ' . $sc['period'] . ' sudah berakhir (expired) dan terkunci otomatis.');
+        if (!$meetingCheck['complete']) throw new RuntimeException($meetingCheck['message']);
 
         $op = (string)($_POST['op'] ?? '');
 
@@ -191,7 +195,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $rombel && $sid) {
                     $ke = null;
                     $ca = ($cur['catatan_guru'] ?? '') ?: $tkSyncData[$msid]['desc'];
                 } else {
-                    $w = weighted_average_ranah($rid, $sid, $msid, $sc['semester']);
+                    $w = calculate_period_average_ranah($rid, $sid, $msid, $sc['semester'], $sc['period']);
                     if ($w['sikap'] === null && $w['pengetahuan'] === null && $w['keterampilan'] === null) continue;
                     $si = $w['sikap'];
                     $pe = $w['pengetahuan'];
@@ -214,8 +218,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $rombel && $sid) {
         }
 
         if ($op === 'save' || $op === 'submit') {
-            if (scope_is_locked()) throw new RuntimeException('Semester terkunci, tidak bisa menyimpan/mengajukan.');
-
             $vCa = $_POST['ca'] ?? [];
             $sel = $_POST['sel'] ?? [];
 
@@ -247,7 +249,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $rombel && $sid) {
                     $pe = null;
                     $ke = null;
                 } else {
-                    $w  = weighted_average_ranah($rid, $sid, $msid, $sc['semester']);
+                    $w  = calculate_period_average_ranah($rid, $sid, $msid, $sc['semester'], $sc['period']);
                     $si = $w['sikap'];
                     $pe = $w['pengetahuan'];
                     $ke = $w['keterampilan'];
@@ -256,14 +258,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $rombel && $sid) {
                 $ca = trim((string)($vCa[$msid] ?? ''));
                 $ca = $ca === '' ? null : mb_substr($ca, 0, 1000);
 
-                $shouldRequireNote = false;
-                if ($op === 'submit') {
-                    // Di titik ini baris yang tidak dicentang sudah di-skip
-                    // (lihat continue di atas), jadi kalau op==='submit' berarti
-                    // siswa ini memang sedang diajukan dan wajib punya catatan.
-                    $shouldRequireNote = true;
-                }
-                if ($shouldRequireNote && $ca === null) {
+                if ($op === 'submit' && $ca === null) {
                     throw new RuntimeException('Catatan guru wajib diisi untuk siswa ' . $m['nama'] . ' sebelum diajukan ke Kepsek.');
                 }
 
@@ -307,8 +302,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $rombel && $sid) {
 $page_title = 'Nilai Akhir ' . $sc['period'];
 require __DIR__ . '/../includes/header.php';
 $predikatJenjang = $rombel['jenjang'] ?? 'SD';
-// KKM (Kriteria Ketuntasan Minimal) sesungguhnya: per mapel + tingkat kelas numerik rombel ini.
-// null jika belum diset utk subject+tingkat ini -> tidak ada highlight merah (lihat kkm_below()).
 $subjectKkm = ($sid && $rombel) ? subject_kkm_for($sid, (int)$rombel['tingkat']) : null;
 $fgStatuses = fg_statuses();
 ?>
@@ -353,7 +346,15 @@ $fgStatuses = fg_statuses();
       <h3 class="card-title"><?= esc($rombel['jenjang'].' '.$rombel['tingkat'].' · '.$rombel['nama']) ?></h3>
       <div class="text-sm text-muted">
         Bucket nilai akhir: <code><?= esc($sc['period']) ?></code> · Lock periode:
-        <strong><?= scope_is_locked() ? '🔒 LOCKED' : 'OPEN' ?></strong>
+        <strong>
+          <?php if (scope_is_locked()): ?>
+            🔒 LOCKED (Manual)
+          <?php elseif ($isExpired): ?>
+            🔒 LOCKED (Expired)
+          <?php else: ?>
+            OPEN
+          <?php endif; ?>
+        </strong>
       </div>
     </div>
     <div class="row" style="gap:.4rem; flex-wrap:wrap">
@@ -363,15 +364,35 @@ $fgStatuses = fg_statuses();
     </div>
   </div>
   <div class="card-body">
-    <?php $ro = !$canWriteFinalGrades || scope_is_locked(); ?>
+    <?php $ro = !$canWriteFinalGrades || scope_is_locked() || $isExpired || !$meetingCheck['complete']; ?>
+
+    <?php if ($isExpired): ?>
+      <div class="alert alert-error" style="margin-bottom:.75rem">
+        🔒 <strong>Periode <?= esc($sc['period']) ?> Sudah Berakhir (Expired):</strong> Batas akhir pengisian sudah lewat<?= !empty($meetingCheck['end']) ? ' (' . esc($meetingCheck['end']) . ')' : '' ?>. Kolom catatan guru dan tombol simpan dikunci otomatis.
+      </div>
+    <?php elseif (!$meetingCheck['complete']): ?>
+      <div class="alert alert-error" style="margin-bottom:.75rem">
+        🔒 <strong>Catatan Guru &amp; Input Nilai Akhir <?= esc($sc['period']) ?> Dikunci:</strong> <?= esc($meetingCheck['message']) ?>
+        <?php if (!empty($meetingCheck['start']) && !empty($meetingCheck['end'])): ?>
+          <div class="text-sm mt-1">Rentang tanggal aktif: <?= esc($meetingCheck['start']) ?> s.d. <?= esc($meetingCheck['end']) ?>.</div>
+        <?php endif; ?>
+      </div>
+    <?php else: ?>
+      <div class="alert alert-success" style="margin-bottom:.75rem">
+        ✅ <?= esc($meetingCheck['message']) ?>
+        <?php if (!empty($meetingCheck['start']) && !empty($meetingCheck['end'])): ?>
+          (Rentang aktif: <?= esc($meetingCheck['start']) ?> s.d. <?= esc($meetingCheck['end']) ?>)
+        <?php endif; ?>
+      </div>
+    <?php endif; ?>
 
     <?php if (!$ro): ?>
       <div class="alert alert-info" style="margin-bottom:.75rem">
-        ⚡ <strong>Auto-sync aktif</strong> — 
+        ⚡ <strong>Auto-sync aktif</strong> —
         <?php if ($isTK): ?>
             Nilai Rata-rata Bintang ditarik otomatis dari Penilaian Harian dan tidak dapat diedit manual. Catatan perkembangan awal digabungkan dari deskripsi harian, namun tetap bisa Anda edit di kolom <em>Catatan Guru</em>.
         <?php else: ?>
-            Nilai Sikap, Pengetahuan & Keterampilan ditarik otomatis dari rata-rata berbobot Penilaian Harian dan tidak dapat diedit manual. Untuk mengubah angka, edit di Penilaian Harian.
+            Nilai <?= esc($sc['period']) ?> dihitung otomatis berdasarkan jumlah pertemuan efektif <?= $sc['period'] === 'PAS' ? '(rata-rata gabungan Nilai Akhir PTS &amp; Nilai PAS)' : '(total nilai PTS dibagi jumlah pertemuan efektif PTS)' ?> dan tidak dapat diedit manual.
         <?php endif; ?>
       </div>
     <?php endif; ?>
@@ -387,12 +408,13 @@ $fgStatuses = fg_statuses();
               <th style="width:36px">#</th>
               <th>NIS</th>
               <th>Nama</th>
-              
+
               <?php if ($isTK): ?>
                 <th style="width:100px; text-align:center;"><span class="badge badge-warning">Nilai Bintang</span></th>
                 <th style="width:150px; text-align:center;">Indikator</th>
                 <th>Catatan / Evaluasi Perkembangan</th>
-                <th style="width:120px; text-align:center;">Foto Bukti</th> <?php else: ?>
+                <th style="width:120px; text-align:center;">Foto Bukti</th>
+              <?php else: ?>
                 <th style="width:90px"><span class="badge badge-info">Sikap</span></th>
                 <th style="width:110px"><span class="badge badge-primary">Pengetahuan</span></th>
                 <th style="width:110px"><span class="badge badge-success">Keterampilan</span></th>
@@ -412,9 +434,9 @@ $fgStatuses = fg_statuses();
             $locked = in_array($st, ['approved','published'], true);
             $disabledAttr = ($ro || $locked) ? 'disabled' : '';
             $vCa = $cur['catatan_guru'] ?? '';
-            
+
             if ($isTK) {
-                $vBintang = $cur['nilai_sikap'] ?? null; 
+                $vBintang = $cur['nilai_sikap'] ?? null;
             } else {
                 $vSi = $cur['nilai_sikap']        ?? '';
                 $vPe = $cur['nilai_pengetahuan']  ?? '';
@@ -432,13 +454,13 @@ $fgStatuses = fg_statuses();
               <td><?= $i+1 ?></td>
               <td><?= esc($m['nis']) ?></td>
               <td><strong><?= esc($m['nama']) ?></strong></td>
-              
+
               <?php if ($isTK): ?>
                 <td class="text-center">
                     <?= $vBintang !== null ? '<strong>'.esc((string)(float)$vBintang).'</strong>' : '<span class="text-muted">—</span>' ?>
                 </td>
                 <td class="text-center">
-                    <?php if ($vBintang !== null): 
+                    <?php if ($vBintang !== null):
                         $starCount = max(1, min(4, (int)round((float)$vBintang)));
                     ?>
                         <div style="color:#f59e0b; font-size:1.15rem; letter-spacing:1px;">
@@ -451,7 +473,7 @@ $fgStatuses = fg_statuses();
                 <td style="min-width: 200px;">
                     <textarea class="input input-sm" name="ca[<?= $msid ?>]" maxlength="1000" rows="2"
                               style="width: 100%; resize: vertical;"
-                              placeholder="Wajib diisi"
+                              placeholder="Wajib diisi saat diajukan"
                               data-note-field data-row-id="<?= $msid ?>"
                               <?= $disabledAttr ?>><?= esc((string)$vCa) ?></textarea>
                 </td>
@@ -472,7 +494,7 @@ $fgStatuses = fg_statuses();
                   <?php else: ?><span class="text-muted">—</span><?php endif; ?>
                 </td>
                 <td><input class="input input-sm" name="ca[<?= $msid ?>]" maxlength="1000"
-                           value="<?= esc((string)$vCa) ?>" placeholder="Wajib diisi"
+                           value="<?= esc((string)$vCa) ?>" placeholder="Wajib diisi saat diajukan"
                            data-note-field data-row-id="<?= $msid ?>"
                            <?= $disabledAttr ?>></td>
               <?php endif; ?>
@@ -513,12 +535,11 @@ $fgStatuses = fg_statuses();
     const submitter = e.submitter;
     const action = submitter && submitter.name === 'op' ? submitter.value : null;
     const noteFields = form.querySelectorAll('[data-note-field]');
-    const shouldRequireAll = action !== 'submit';
 
     noteFields.forEach(field => {
       const rowId = field.getAttribute('data-row-id');
-      const checkbox = rowId ? form.querySelector('input.rowSel[name="sel[' + rowId + ']" ]') : null;
-      const shouldRequire = shouldRequireAll || (checkbox && checkbox.checked);
+      const checkbox = rowId ? form.querySelector('input.rowSel[name="sel[' + rowId + ']"]') : null;
+      const shouldRequire = action === 'submit' && Boolean(checkbox && checkbox.checked);
       field.required = shouldRequire;
     });
 

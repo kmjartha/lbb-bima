@@ -46,296 +46,309 @@ function ensure_jenjang_enum_support(PDO $pdo): void
     }
 }
 
+function save_period_ranges(PDO $pdo, int $yearId, string $semester, ?string $ptsStart, ?string $ptsEnd, ?string $pasStart, ?string $pasEnd, int $userId): void
+{
+    $pdo->prepare(
+        "INSERT INTO academic_period_ranges
+         (academic_year_id, semester, pts_start, pts_end, pas_start, pas_end, updated_by)
+         VALUES (:y, :sem, :ps, :pe, :as_, :ae, :u)
+         ON DUPLICATE KEY UPDATE
+           pts_start = VALUES(pts_start),
+           pts_end   = VALUES(pts_end),
+           pas_start = VALUES(pas_start),
+           pas_end   = VALUES(pas_end),
+           updated_by = VALUES(updated_by)"
+    )->execute([
+        'y'   => $yearId,
+        'sem' => $semester,
+        'ps'  => $ptsStart ?: null,
+        'pe'  => $ptsEnd ?: null,
+        'as_' => $pasStart ?: null,
+        'ae'  => $pasEnd ?: null,
+        'u'   => $userId,
+    ]);
+}
+
 // ---------- POST handlers ----------
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
         csrf_check();
         $op = (string)($_POST['op'] ?? '');
 
+        $validateDate = function (string $value, string $label): string {
+            $d = DateTime::createFromFormat('Y-m-d', $value);
+            if (!$d || $d->format('Y-m-d') !== $value) {
+                throw new RuntimeException("$label harus format YYYY-MM-DD.");
+            }
+            return $value;
+        };
+
+        $validateOptDate = function (?string $value, string $label) use ($validateDate): ?string {
+            $v = trim((string)($value ?? ''));
+            if ($v === '') return null;
+            return $validateDate($v, $label);
+        };
+
         if ($op === 'create') {
-    require_administrator();
-    $label = req_str($_POST, 'label', 9);
-    if (!preg_match('#^\d{4}/\d{4}$#', $label)) {
-        throw new RuntimeException('Format tahun ajaran: YYYY/YYYY (contoh 2025/2026).');
-    }
-    $ganjil_start = req_str($_POST, 'ganjil_start', 10);
-    $ganjil_end   = req_str($_POST, 'ganjil_end', 10);
-    $genap_start  = req_str($_POST, 'genap_start', 10);
-    $genap_end    = req_str($_POST, 'genap_end', 10);
-    $copy_from     = int_or_null($_POST['copy_from'] ?? null);
-    $set_active    = !empty($_POST['set_active']);
-
-    $validateDate = function (string $value, string $label): string {
-        $d = DateTime::createFromFormat('Y-m-d', $value);
-        if (!$d || $d->format('Y-m-d') !== $value) {
-            throw new RuntimeException("$label harus format YYYY-MM-DD.");
-        }
-        return $value;
-    };
-
-    $ganjil_start = $validateDate($ganjil_start, 'Semester Ganjil mulai');
-    $ganjil_end   = $validateDate($ganjil_end,   'Semester Ganjil selesai');
-    $genap_start  = $validateDate($genap_start,  'Semester Genap mulai');
-    $genap_end    = $validateDate($genap_end,    'Semester Genap selesai');
-    if ($ganjil_start > $ganjil_end) {
-        throw new RuntimeException('Semester Ganjil: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
-    }
-    if ($genap_start > $genap_end) {
-        throw new RuntimeException('Semester Genap: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
-    }
-
-    ensure_jenjang_enum_support($pdo);
-    $pdo->beginTransaction();
-
-    // 1) create the new year + semester state rows
-    $pdo->prepare("INSERT INTO academic_years (label, is_active) VALUES (:l, 0)")
-        ->execute(['l' => $label]);
-    $newId = (int)$pdo->lastInsertId();
-    $pdo->prepare("INSERT INTO semesters_state (academic_year_id, semester, start_date, end_date)
-                   VALUES (:y1,'ganjil',:g1s,:g1e),(:y2,'genap',:g2s,:g2e)")
-        ->execute([
-            'y1' => $newId,
-            'y2' => $newId,
-            'g1s' => $ganjil_start,
-            'g1e' => $ganjil_end,
-            'g2s' => $genap_start,
-            'g2e' => $genap_end,
-        ]);
-
-    // 2) deep copy if requested
-    if ($copy_from) {
-
-        // helper: remap an old id through a map (returns null if missing)
-        $map = function (array $m, $k) { return isset($m[$k]) ? $m[$k] : null; };
-
-        // ---- subject_categories ----
-        $catMap = [];
-        $s = $pdo->prepare("SELECT id, nama FROM subject_categories WHERE academic_year_id = :y");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT INTO subject_categories (academic_year_id, nama) VALUES (:y,:n)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $ins->execute(['y' => $newId, 'n' => $r['nama']]);
-            $catMap[(int)$r['id']] = (int)$pdo->lastInsertId();
-        }
-
-        // ---- subjects ----
-        // Exclude elective-derived ("shadow") subjects: their source of truth
-        // is an elective option, which this routine does not copy. Copying
-        // them here would create orphaned plain subjects in the new year.
-        $subjMap = [];
-        $s = $pdo->prepare("SELECT id, kode, nama, category_id
-                            FROM subjects
-                            WHERE academic_year_id = :y AND deleted_at IS NULL
-                              AND elective_class_id IS NULL");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT INTO subjects (academic_year_id, kode, nama, category_id)
-                              VALUES (:y, :k, :n, :c)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $ins->execute([
-                'y' => $newId,
-                'k' => $r['kode'],
-                'n' => $r['nama'],
-                'c' => $r['category_id'] ? $map($catMap, (int)$r['category_id']) : null,
-            ]);
-            $subjMap[(int)$r['id']] = (int)$pdo->lastInsertId();
-        }
-
-        // ---- subject_jenjang_map (per new subject) ----
-        if ($subjMap) {
-            $s = $pdo->prepare("SELECT subject_id, jenjang FROM subject_jenjang_map
-                                WHERE subject_id IN (" . implode(',', array_keys($subjMap)) . ")");
-            $s->execute();
-            $ins = $pdo->prepare("INSERT IGNORE INTO subject_jenjang_map (subject_id, jenjang) VALUES (:s,:j)");
-            foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-                $ins->execute(['s' => $subjMap[(int)$r['subject_id']], 'j' => normalize_jenjang($r['jenjang'] ?? null)]);
+            require_administrator();
+            $label = req_str($_POST, 'label', 9);
+            if (!preg_match('#^\d{4}/\d{4}$#', $label)) {
+                throw new RuntimeException('Format tahun ajaran: YYYY/YYYY (contoh 2025/2026).');
             }
-        }
+            $ganjil_start = $validateDate(req_str($_POST, 'ganjil_start', 10), 'Semester Ganjil mulai');
+            $ganjil_end   = $validateDate(req_str($_POST, 'ganjil_end', 10),   'Semester Ganjil selesai');
+            $genap_start  = $validateDate(req_str($_POST, 'genap_start', 10),  'Semester Genap mulai');
+            $genap_end    = $validateDate(req_str($_POST, 'genap_end', 10),    'Semester Genap selesai');
 
-        // ---- students (year-scoped after migration) ----
-        $stuMap = [];
-        $s = $pdo->prepare("SELECT * FROM students
-                            WHERE academic_year_id = :y AND deleted_at IS NULL");
-        $s->execute(['y' => $copy_from]);
-        $cols = ['nisn','nis','nama','jenjang','tingkat','jk','tempat_lahir','tgl_lahir',
-                 'alamat','nama_ayah','nama_ibu','pekerjaan_ayah','pekerjaan_ibu',
-                 'telp_ortu','foto_path','is_active'];
-        $colList   = 'academic_year_id,' . implode(',', $cols);
-        $placeList = ':academic_year_id,' . implode(',', array_map(fn($c)=>':'.$c, $cols));
-        $ins = $pdo->prepare("INSERT INTO students ($colList) VALUES ($placeList)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $params = ['academic_year_id' => $newId];
-            foreach ($cols as $c) {
-                $params[$c] = ($c === 'jenjang') ? normalize_jenjang($r[$c] ?? null) : $r[$c];
-            }
-            $ins->execute($params);
-            $stuMap[(int)$r['id']] = (int)$pdo->lastInsertId();
-        }
+            $gj_pts_start = $validateOptDate($_POST['ganjil_pts_start'] ?? null, 'Ganjil PTS mulai');
+            $gj_pts_end   = $validateOptDate($_POST['ganjil_pts_end']   ?? null, 'Ganjil PTS selesai');
+            $gj_pas_start = $validateOptDate($_POST['ganjil_pas_start'] ?? null, 'Ganjil PAS mulai');
+            $gj_pas_end   = $validateOptDate($_POST['ganjil_pas_end']   ?? null, 'Ganjil PAS selesai');
 
-        // ---- rombel ----
-        $rombelMap = [];
-        $s = $pdo->prepare("SELECT * FROM rombel
-                            WHERE academic_year_id = :y AND deleted_at IS NULL");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT INTO rombel
-            (academic_year_id, jenjang, tingkat, nama, wali_id, kapasitas)
-            VALUES (:y,:j,:t,:n,:w,:k)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $ins->execute([
-                'y' => $newId,
-                'j' => normalize_jenjang($r['jenjang'] ?? null),
-                't' => $r['tingkat'],
-                'n' => $r['nama'],
-                'w' => $r['wali_id'],          // users.id — global, do not remap
-                'k' => $r['kapasitas'],
-            ]);
-            $rombelMap[(int)$r['id']] = (int)$pdo->lastInsertId();
-        }
+            $gn_pts_start = $validateOptDate($_POST['genap_pts_start'] ?? null, 'Genap PTS mulai');
+            $gn_pts_end   = $validateOptDate($_POST['genap_pts_end']   ?? null, 'Genap PTS selesai');
+            $gn_pas_start = $validateOptDate($_POST['genap_pas_start'] ?? null, 'Genap PAS mulai');
+            $gn_pas_end   = $validateOptDate($_POST['genap_pas_end']   ?? null, 'Genap PAS selesai');
 
-        // ---- rombel_members (with remapped student + rombel ids) ----
-        if ($rombelMap) {
-            $s = $pdo->prepare("SELECT rombel_id, student_id FROM rombel_members
-                                WHERE rombel_id IN (" . implode(',', array_keys($rombelMap)) . ")");
-            $s->execute();
-            $ins = $pdo->prepare("INSERT IGNORE INTO rombel_members (rombel_id, student_id) VALUES (:r,:s)");
-            foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-                $newSid = $stuMap[(int)$r['student_id']] ?? null;
-                if (!$newSid) continue; // student wasn't copied (inactive/deleted)
-                $ins->execute([
-                    'r' => $rombelMap[(int)$r['rombel_id']],
-                    's' => $newSid,
+            $copy_from  = int_or_null($_POST['copy_from'] ?? null);
+            $set_active = !empty($_POST['set_active']);
+
+            if ($ganjil_start > $ganjil_end) throw new RuntimeException('Semester Ganjil: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($genap_start > $genap_end)   throw new RuntimeException('Semester Genap: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gj_pts_start && $gj_pts_end && $gj_pts_start > $gj_pts_end) throw new RuntimeException('Ganjil PTS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gj_pas_start && $gj_pas_end && $gj_pas_start > $gj_pas_end) throw new RuntimeException('Ganjil PAS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gn_pts_start && $gn_pts_end && $gn_pts_start > $gn_pts_end) throw new RuntimeException('Genap PTS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gn_pas_start && $gn_pas_end && $gn_pas_start > $gn_pas_end) throw new RuntimeException('Genap PAS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+
+            ensure_jenjang_enum_support($pdo);
+            $pdo->beginTransaction();
+
+            // 1) create the new year + semester state rows
+            $pdo->prepare("INSERT INTO academic_years (label, is_active) VALUES (:l, 0)")
+                ->execute(['l' => $label]);
+            $newId = (int)$pdo->lastInsertId();
+            $pdo->prepare("INSERT INTO semesters_state (academic_year_id, semester, start_date, end_date)
+                           VALUES (:y1,'ganjil',:g1s,:g1e),(:y2,'genap',:g2s,:g2e)")
+                ->execute([
+                    'y1' => $newId,
+                    'y2' => $newId,
+                    'g1s' => $ganjil_start,
+                    'g1e' => $ganjil_end,
+                    'g2s' => $genap_start,
+                    'g2e' => $genap_end,
                 ]);
+
+            // 1b) save PTS & PAS date ranges
+            save_period_ranges($pdo, $newId, 'ganjil', $gj_pts_start, $gj_pts_end, $gj_pas_start, $gj_pas_end, (int)$u['id']);
+            save_period_ranges($pdo, $newId, 'genap',  $gn_pts_start, $gn_pts_end, $gn_pas_start, $gn_pas_end, (int)$u['id']);
+
+            // 2) deep copy if requested
+            if ($copy_from) {
+                $map = function (array $m, $k) { return isset($m[$k]) ? $m[$k] : null; };
+
+                $catMap = [];
+                $s = $pdo->prepare("SELECT id, nama FROM subject_categories WHERE academic_year_id = :y");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT INTO subject_categories (academic_year_id, nama) VALUES (:y,:n)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $ins->execute(['y' => $newId, 'n' => $r['nama']]);
+                    $catMap[(int)$r['id']] = (int)$pdo->lastInsertId();
+                }
+
+                $subjMap = [];
+                $s = $pdo->prepare("SELECT id, kode, nama, category_id
+                                    FROM subjects
+                                    WHERE academic_year_id = :y AND deleted_at IS NULL
+                                      AND elective_class_id IS NULL");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT INTO subjects (academic_year_id, kode, nama, category_id)
+                                      VALUES (:y, :k, :n, :c)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $ins->execute([
+                        'y' => $newId,
+                        'k' => $r['kode'],
+                        'n' => $r['nama'],
+                        'c' => $r['category_id'] ? $map($catMap, (int)$r['category_id']) : null,
+                    ]);
+                    $subjMap[(int)$r['id']] = (int)$pdo->lastInsertId();
+                }
+
+                if ($subjMap) {
+                    $s = $pdo->prepare("SELECT subject_id, jenjang FROM subject_jenjang_map
+                                        WHERE subject_id IN (" . implode(',', array_keys($subjMap)) . ")");
+                    $s->execute();
+                    $ins = $pdo->prepare("INSERT IGNORE INTO subject_jenjang_map (subject_id, jenjang) VALUES (:s,:j)");
+                    foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                        $ins->execute(['s' => $subjMap[(int)$r['subject_id']], 'j' => normalize_jenjang($r['jenjang'] ?? null)]);
+                    }
+                }
+
+                $stuMap = [];
+                $s = $pdo->prepare("SELECT * FROM students
+                                    WHERE academic_year_id = :y AND deleted_at IS NULL");
+                $s->execute(['y' => $copy_from]);
+                $cols = ['nisn','nis','nama','jenjang','tingkat','jk','tempat_lahir','tgl_lahir',
+                         'alamat','nama_ayah','nama_ibu','pekerjaan_ayah','pekerjaan_ibu',
+                         'telp_ortu','foto_path','is_active'];
+                $colList   = 'academic_year_id,' . implode(',', $cols);
+                $placeList = ':academic_year_id,' . implode(',', array_map(fn($c)=>':'.$c, $cols));
+                $ins = $pdo->prepare("INSERT INTO students ($colList) VALUES ($placeList)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $params = ['academic_year_id' => $newId];
+                    foreach ($cols as $c) {
+                        $params[$c] = ($c === 'jenjang') ? normalize_jenjang($r[$c] ?? null) : $r[$c];
+                    }
+                    $ins->execute($params);
+                    $stuMap[(int)$r['id']] = (int)$pdo->lastInsertId();
+                }
+
+                $rombelMap = [];
+                $s = $pdo->prepare("SELECT * FROM rombel
+                                    WHERE academic_year_id = :y AND deleted_at IS NULL");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT INTO rombel
+                    (academic_year_id, jenjang, tingkat, nama, wali_id, kapasitas)
+                    VALUES (:y,:j,:t,:n,:w,:k)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $ins->execute([
+                        'y' => $newId,
+                        'j' => normalize_jenjang($r['jenjang'] ?? null),
+                        't' => $r['tingkat'],
+                        'n' => $r['nama'],
+                        'w' => $r['wali_id'],
+                        'k' => $r['kapasitas'],
+                    ]);
+                    $rombelMap[(int)$r['id']] = (int)$pdo->lastInsertId();
+                }
+
+                if ($rombelMap) {
+                    $s = $pdo->prepare("SELECT rombel_id, student_id FROM rombel_members
+                                        WHERE rombel_id IN (" . implode(',', array_keys($rombelMap)) . ")");
+                    $s->execute();
+                    $ins = $pdo->prepare("INSERT IGNORE INTO rombel_members (rombel_id, student_id) VALUES (:r,:s)");
+                    foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                        $newSid = $stuMap[(int)$r['student_id']] ?? null;
+                        if (!$newSid) continue;
+                        $ins->execute([
+                            'r' => $rombelMap[(int)$r['rombel_id']],
+                            's' => $newSid,
+                        ]);
+                    }
+                }
+
+                if ($rombelMap) {
+                    $s = $pdo->prepare("SELECT rombel_id, subject_id, teacher_id, semester
+                                        FROM rombel_subject_teachers
+                                        WHERE rombel_id IN (" . implode(',', array_keys($rombelMap)) . ")");
+                    $s->execute();
+                    $ins = $pdo->prepare("INSERT IGNORE INTO rombel_subject_teachers
+                        (rombel_id, subject_id, teacher_id, semester) VALUES (:r,:s,:t,:sem)");
+                    foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                        $newSubj = $subjMap[(int)$r['subject_id']] ?? null;
+                        if (!$newSubj) continue;
+                        $ins->execute([
+                            'r'   => $rombelMap[(int)$r['rombel_id']],
+                            's'   => $newSubj,
+                            't'   => $r['teacher_id'],
+                            'sem' => $r['semester'],
+                        ]);
+                    }
+                }
+
+                $s = $pdo->prepare("SELECT teacher_id FROM teacher_years WHERE academic_year_id = :y");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT IGNORE INTO teacher_years (teacher_id, academic_year_id) VALUES (:t,:y)");
+                foreach ($s->fetchAll(PDO::FETCH_COLUMN) as $tid) {
+                    $ins->execute(['t' => $tid, 'y' => $newId]);
+                }
+
+                $s = $pdo->prepare("SELECT jenjang, grade, min_val, max_val, predikat
+                                    FROM kkm_settings WHERE academic_year_id = :y");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT INTO kkm_settings
+                    (academic_year_id, jenjang, grade, min_val, max_val, predikat)
+                    VALUES (:y,:j,:g,:mn,:mx,:p)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $ins->execute([
+                        'y'=>$newId,'j'=>$r['jenjang'],'g'=>$r['grade'],
+                        'mn'=>$r['min_val'],'mx'=>$r['max_val'],'p'=>$r['predikat']
+                    ]);
+                }
+
+                $s = $pdo->prepare("SELECT nama, kategori FROM character_aspects WHERE academic_year_id = :y");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT INTO character_aspects (academic_year_id, nama, kategori) VALUES (:y,:n,:k)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $ins->execute(['y'=>$newId,'n'=>$r['nama'],'k'=>$r['kategori']]);
+                }
+
+                $s = $pdo->prepare("SELECT jenjang, layout_json, header_img, footer_img
+                                    FROM report_templates WHERE academic_year_id = :y");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT INTO report_templates
+                    (academic_year_id, jenjang, layout_json, header_img, footer_img)
+                    VALUES (:y,:j,:l,:h,:f)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $ins->execute([
+                        'y'=>$newId,'j'=>$r['jenjang'],'l'=>$r['layout_json'],
+                        'h'=>$r['header_img'],'f'=>$r['footer_img'],
+                    ]);
+                }
+
+                $s = $pdo->prepare("SELECT jenjang, slot, nama, jabatan, ttd_path
+                                    FROM report_signatures WHERE academic_year_id = :y");
+                $s->execute(['y' => $copy_from]);
+                $ins = $pdo->prepare("INSERT INTO report_signatures
+                    (academic_year_id, jenjang, slot, nama, jabatan, ttd_path)
+                    VALUES (:y,:j,:s,:n,:jb,:t)");
+                foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
+                    $ins->execute([
+                        'y'=>$newId,'j'=>$r['jenjang'],'s'=>$r['slot'],
+                        'n'=>$r['nama'],'jb'=>$r['jabatan'],'t'=>$r['ttd_path'],
+                    ]);
+                }
             }
-        }
 
-        // ---- rombel_subject_teachers (remap rombel + subject; teacher stays) ----
-        if ($rombelMap) {
-            $s = $pdo->prepare("SELECT rombel_id, subject_id, teacher_id, semester
-                                FROM rombel_subject_teachers
-                                WHERE rombel_id IN (" . implode(',', array_keys($rombelMap)) . ")");
-            $s->execute();
-            $ins = $pdo->prepare("INSERT IGNORE INTO rombel_subject_teachers
-                (rombel_id, subject_id, teacher_id, semester) VALUES (:r,:s,:t,:sem)");
-            foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-                $newSubj = $subjMap[(int)$r['subject_id']] ?? null;
-                if (!$newSubj) continue;
-                $ins->execute([
-                    'r'   => $rombelMap[(int)$r['rombel_id']],
-                    's'   => $newSubj,
-                    't'   => $r['teacher_id'],
-                    'sem' => $r['semester'],
-                ]);
+            if ($set_active) {
+                $pdo->exec("UPDATE academic_years SET is_active = 0");
+                $pdo->prepare("UPDATE academic_years SET is_active = 1 WHERE id = :id")
+                    ->execute(['id' => $newId]);
+                $_SESSION['scope']['year_id'] = $newId;
             }
+
+            $pdo->commit();
+            audit('create', 'academic_year:' . $label, ['copy_from' => $copy_from, 'deep_copy' => (bool)$copy_from]);
+            flash('success', $copy_from ? "Tahun ajaran $label dibuat (salinan independen dari TA sumber)." : "Tahun ajaran $label dibuat (kosong).");
+            redirect('admin/academic_years.php');
         }
-
-        // ---- teacher_years (carry guru list into the new TA) ----
-        $s = $pdo->prepare("SELECT teacher_id FROM teacher_years WHERE academic_year_id = :y");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT IGNORE INTO teacher_years (teacher_id, academic_year_id) VALUES (:t,:y)");
-        foreach ($s->fetchAll(PDO::FETCH_COLUMN) as $tid) {
-            $ins->execute(['t' => $tid, 'y' => $newId]);
-        }
-
-        // ---- kkm_settings ----
-        $s = $pdo->prepare("SELECT jenjang, grade, min_val, max_val, predikat
-                            FROM kkm_settings WHERE academic_year_id = :y");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT INTO kkm_settings
-            (academic_year_id, jenjang, grade, min_val, max_val, predikat)
-            VALUES (:y,:j,:g,:mn,:mx,:p)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $ins->execute([
-                'y'=>$newId,'j'=>$r['jenjang'],'g'=>$r['grade'],
-                'mn'=>$r['min_val'],'mx'=>$r['max_val'],'p'=>$r['predikat']
-            ]);
-        }
-
-        // ---- character_aspects ----
-        $s = $pdo->prepare("SELECT nama, kategori FROM character_aspects WHERE academic_year_id = :y");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT INTO character_aspects (academic_year_id, nama, kategori) VALUES (:y,:n,:k)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $ins->execute(['y'=>$newId,'n'=>$r['nama'],'k'=>$r['kategori']]);
-        }
-
-        // ---- report_templates + report_signatures ----
-        $s = $pdo->prepare("SELECT jenjang, layout_json, header_img, footer_img
-                            FROM report_templates WHERE academic_year_id = :y");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT INTO report_templates
-            (academic_year_id, jenjang, layout_json, header_img, footer_img)
-            VALUES (:y,:j,:l,:h,:f)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $ins->execute([
-                'y'=>$newId,'j'=>$r['jenjang'],'l'=>$r['layout_json'],
-                'h'=>$r['header_img'],'f'=>$r['footer_img'],
-            ]);
-        }
-        $s = $pdo->prepare("SELECT jenjang, slot, nama, jabatan, ttd_path
-                            FROM report_signatures WHERE academic_year_id = :y");
-        $s->execute(['y' => $copy_from]);
-        $ins = $pdo->prepare("INSERT INTO report_signatures
-            (academic_year_id, jenjang, slot, nama, jabatan, ttd_path)
-            VALUES (:y,:j,:s,:n,:jb,:t)");
-        foreach ($s->fetchAll(PDO::FETCH_ASSOC) as $r) {
-            $ins->execute([
-                'y'=>$newId,'j'=>$r['jenjang'],'s'=>$r['slot'],
-                'n'=>$r['nama'],'jb'=>$r['jabatan'],'t'=>$r['ttd_path'],
-            ]);
-        }
-
-        // NOTE: assessment data (attendance, grades_daily, grade_descriptions,
-        // final_grades, character_evaluations, general_evaluations, achievements)
-        // is intentionally NOT copied — those are produced fresh in the new tahun ajaran.
-    }
-
-    if ($set_active) {
-        $pdo->exec("UPDATE academic_years SET is_active = 0");
-        $pdo->prepare("UPDATE academic_years SET is_active = 1 WHERE id = :id")
-            ->execute(['id' => $newId]);
-        $_SESSION['scope']['year_id'] = $newId;
-    }
-
-    $pdo->commit();
-    audit('create', 'academic_year:' . $label,
-          ['copy_from' => $copy_from, 'deep_copy' => (bool)$copy_from]);
-    flash('success',
-          $copy_from
-            ? "Tahun ajaran $label dibuat (salinan independen dari TA sumber)."
-            : "Tahun ajaran $label dibuat (kosong).");
-    redirect('admin/academic_years.php');
-}
-
 
         if ($op === 'edit_dates') {
             require_administrator();
-            $yearId = (int)($_POST['year_id'] ?? 0);
-            $ganjilStart = req_str($_POST, 'ganjil_start', 10);
-            $ganjilEnd   = req_str($_POST, 'ganjil_end', 10);
-            $genapStart  = req_str($_POST, 'genap_start', 10);
-            $genapEnd    = req_str($_POST, 'genap_end', 10);
+            $yearId      = (int)($_POST['year_id'] ?? 0);
+            $ganjilStart = $validateDate(req_str($_POST, 'ganjil_start', 10), 'Semester Ganjil mulai');
+            $ganjilEnd   = $validateDate(req_str($_POST, 'ganjil_end', 10),   'Semester Ganjil selesai');
+            $genapStart  = $validateDate(req_str($_POST, 'genap_start', 10),  'Semester Genap mulai');
+            $genapEnd    = $validateDate(req_str($_POST, 'genap_end', 10),    'Semester Genap selesai');
 
-            $validateDate = function (string $value, string $label): string {
-                $d = DateTime::createFromFormat('Y-m-d', $value);
-                if (!$d || $d->format('Y-m-d') !== $value) {
-                    throw new RuntimeException("$label harus format YYYY-MM-DD.");
-                }
-                return $value;
-            };
+            $gjPtsStart = $validateOptDate($_POST['ganjil_pts_start'] ?? null, 'Ganjil PTS mulai');
+            $gjPtsEnd   = $validateOptDate($_POST['ganjil_pts_end']   ?? null, 'Ganjil PTS selesai');
+            $gjPasStart = $validateOptDate($_POST['ganjil_pas_start'] ?? null, 'Ganjil PAS mulai');
+            $gjPasEnd   = $validateOptDate($_POST['ganjil_pas_end']   ?? null, 'Ganjil PAS selesai');
 
-            $ganjilStart = $validateDate($ganjilStart, 'Semester Ganjil mulai');
-            $ganjilEnd   = $validateDate($ganjilEnd,   'Semester Ganjil selesai');
-            $genapStart  = $validateDate($genapStart,  'Semester Genap mulai');
-            $genapEnd    = $validateDate($genapEnd,    'Semester Genap selesai');
+            $gnPtsStart = $validateOptDate($_POST['genap_pts_start'] ?? null, 'Genap PTS mulai');
+            $gnPtsEnd   = $validateOptDate($_POST['genap_pts_end']   ?? null, 'Genap PTS selesai');
+            $gnPasStart = $validateOptDate($_POST['genap_pas_start'] ?? null, 'Genap PAS mulai');
+            $gnPasEnd   = $validateOptDate($_POST['genap_pas_end']   ?? null, 'Genap PAS selesai');
 
-            if ($ganjilStart > $ganjilEnd) {
-                throw new RuntimeException('Semester Ganjil: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
-            }
-            if ($genapStart > $genapEnd) {
-                throw new RuntimeException('Semester Genap: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
-            }
+            if ($ganjilStart > $ganjilEnd) throw new RuntimeException('Semester Ganjil: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($genapStart > $genapEnd)   throw new RuntimeException('Semester Genap: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gjPtsStart && $gjPtsEnd && $gjPtsStart > $gjPtsEnd) throw new RuntimeException('Ganjil PTS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gjPasStart && $gjPasEnd && $gjPasStart > $gjPasEnd) throw new RuntimeException('Ganjil PAS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gnPtsStart && $gnPtsEnd && $gnPtsStart > $gnPtsEnd) throw new RuntimeException('Genap PTS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
+            if ($gnPasStart && $gnPasEnd && $gnPasStart > $gnPasEnd) throw new RuntimeException('Genap PAS: tanggal mulai harus sebelum atau sama dengan tanggal selesai.');
 
             $pdo->beginTransaction();
-            $check = $pdo->prepare("SELECT 1 FROM semesters_state WHERE academic_year_id = :y AND semester = :s");
+            $check  = $pdo->prepare("SELECT 1 FROM semesters_state WHERE academic_year_id = :y AND semester = :s");
             $update = $pdo->prepare("UPDATE semesters_state SET start_date = :sd, end_date = :ed WHERE academic_year_id = :y AND semester = :s");
             $insert = $pdo->prepare("INSERT INTO semesters_state (academic_year_id, semester, start_date, end_date) VALUES (:y, :s, :sd, :ed)");
 
@@ -351,9 +364,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
 
+            save_period_ranges($pdo, $yearId, 'ganjil', $gjPtsStart, $gjPtsEnd, $gjPasStart, $gjPasEnd, (int)$u['id']);
+            save_period_ranges($pdo, $yearId, 'genap',  $gnPtsStart, $gnPtsEnd, $gnPasStart, $gnPasEnd, (int)$u['id']);
+
             $pdo->commit();
             audit('edit_dates', 'academic_year:' . $yearId);
-            flash('success', 'Tanggal semester berhasil diperbarui.');
+            flash('success', 'Tanggal semester serta rentang PTS & PAS berhasil diperbarui.');
             redirect('admin/academic_years.php');
         }
 
@@ -375,7 +391,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $yearId   = (int)($_POST['year_id'] ?? 0);
             $semester = (string)($_POST['semester'] ?? '');
             if (!in_array($semester, ['ganjil','genap'], true)) throw new RuntimeException('Semester invalid.');
-            // Ensure a row exists, then flip the per-semester lock.
             [$startDate, $endDate] = semester_date_window($yearId, $semester);
             $pdo->prepare(
                 "INSERT IGNORE INTO semesters_state (academic_year_id, semester, start_date, end_date)
@@ -391,8 +406,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($op === 'delete') {
             require_administrator();
             $id = (int)($_POST['id'] ?? 0);
-            // Refuse to delete the active year
-            $isActive = (int)$pdo->prepare("SELECT is_active FROM academic_years WHERE id = :id");
             $stmt = $pdo->prepare("SELECT is_active FROM academic_years WHERE id = :id");
             $stmt->execute(['id' => $id]);
             if ((int)$stmt->fetchColumn() === 1) throw new RuntimeException('Tidak bisa menghapus tahun ajaran yang aktif.');
@@ -413,7 +426,11 @@ $years = $pdo->query(
         COALESCE((SELECT semester_locked FROM semesters_state WHERE academic_year_id=y.id AND semester='ganjil'),0) AS gj_lock,
         COALESCE((SELECT semester_locked FROM semesters_state WHERE academic_year_id=y.id AND semester='genap'),0)  AS gn_lock,
         COALESCE((SELECT CONCAT_WS(' - ', start_date, end_date) FROM semesters_state WHERE academic_year_id=y.id AND semester='ganjil'), '—') AS gj_range,
-        COALESCE((SELECT CONCAT_WS(' - ', start_date, end_date) FROM semesters_state WHERE academic_year_id=y.id AND semester='genap'),  '—') AS gn_range
+        COALESCE((SELECT CONCAT_WS(' - ', start_date, end_date) FROM semesters_state WHERE academic_year_id=y.id AND semester='genap'),  '—') AS gn_range,
+        (SELECT CONCAT_WS(' - ', pts_start, pts_end) FROM academic_period_ranges WHERE academic_year_id=y.id AND semester='ganjil') AS gj_pts_range,
+        (SELECT CONCAT_WS(' - ', pas_start, pas_end) FROM academic_period_ranges WHERE academic_year_id=y.id AND semester='ganjil') AS gj_pas_range,
+        (SELECT CONCAT_WS(' - ', pts_start, pts_end) FROM academic_period_ranges WHERE academic_year_id=y.id AND semester='genap')  AS gn_pts_range,
+        (SELECT CONCAT_WS(' - ', pas_start, pas_end) FROM academic_period_ranges WHERE academic_year_id=y.id AND semester='genap')  AS gn_pas_range
      FROM academic_years y ORDER BY label DESC"
 )->fetchAll();
 
@@ -426,9 +443,22 @@ if ($editYearId) {
         $stmt->execute(['y' => $editYearId]);
         foreach ($stmt->fetchAll() as $row) {
             $editDates[$row['semester']] = [
-                'start' => (string)$row['start_date'],
-                'end'   => (string)$row['end_date'],
+                'start'     => (string)$row['start_date'],
+                'end'       => (string)$row['end_date'],
+                'pts_start' => '',
+                'pts_end'   => '',
+                'pas_start' => '',
+                'pas_end'   => '',
             ];
+        }
+        $stmt = $pdo->prepare("SELECT semester, pts_start, pts_end, pas_start, pas_end FROM academic_period_ranges WHERE academic_year_id = :y");
+        $stmt->execute(['y' => $editYearId]);
+        foreach ($stmt->fetchAll() as $row) {
+            $sem = $row['semester'];
+            $editDates[$sem]['pts_start'] = (string)($row['pts_start'] ?? '');
+            $editDates[$sem]['pts_end']   = (string)($row['pts_end'] ?? '');
+            $editDates[$sem]['pas_start'] = (string)($row['pas_start'] ?? '');
+            $editDates[$sem]['pas_end']   = (string)($row['pas_end'] ?? '');
         }
     }
 }
@@ -442,26 +472,45 @@ require __DIR__ . '/../../includes/header.php';
 <div class="card mb-4">
   <div class="card-header"><h3 class="card-title">Tambah Tahun Ajaran</h3></div>
   <div class="card-body">
-    <form method="post" class="row" style="align-items: end">
+    <form method="post">
       <?= csrf_field() ?><input type="hidden" name="op" value="create">
-      <div class="field" style="flex: 1"><label class="label">Label *</label><input class="input" name="label" placeholder="2025/2026" pattern="\d{4}/\d{4}" required></div>
-      <div class="field" style="flex: 1">
-        <label class="label">Salin dari</label>
-        <select class="select" name="copy_from">
-          <option value="">— Mulai kosong —</option>
-          <?php foreach ($years as $y): ?>
-            <option value="<?= (int)$y['id'] ?>"><?= esc($y['label']) ?></option>
-          <?php endforeach; ?>
-        </select>
+      <div class="row" style="align-items: end; gap:.75rem; flex-wrap:wrap">
+        <div class="field" style="flex: 1; min-width:160px"><label class="label">Label *</label><input class="input" name="label" placeholder="2025/2026" pattern="\d{4}/\d{4}" required></div>
+        <div class="field" style="flex: 1; min-width:200px">
+          <label class="label">Salin dari</label>
+          <select class="select" name="copy_from">
+            <option value="">— Mulai kosong —</option>
+            <?php foreach ($years as $y): ?>
+              <option value="<?= (int)$y['id'] ?>"><?= esc($y['label']) ?></option>
+            <?php endforeach; ?>
+          </select>
+        </div>
+        <div class="field" style="flex: 0 0 auto">
+          <label class="checkbox-row"><input type="checkbox" name="set_active" value="1"> Jadikan aktif</label>
+        </div>
       </div>
-      <div class="field" style="flex: 1"><label class="label">Ganjil mulai *</label><input class="input" type="date" name="ganjil_start" required></div>
-      <div class="field" style="flex: 1"><label class="label">Ganjil selesai *</label><input class="input" type="date" name="ganjil_end" required></div>
-      <div class="field" style="flex: 1"><label class="label">Genap mulai *</label><input class="input" type="date" name="genap_start" required></div>
-      <div class="field" style="flex: 1"><label class="label">Genap selesai *</label><input class="input" type="date" name="genap_end" required></div>
-      <div class="field" style="flex: 0 0 auto">
-        <label class="checkbox-row"><input type="checkbox" name="set_active" value="1"> Jadikan aktif</label>
+
+      <div class="row mt-3" style="gap:.75rem; flex-wrap:wrap">
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Ganjil mulai *</label><input class="input" type="date" name="ganjil_start" required></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Ganjil selesai *</label><input class="input" type="date" name="ganjil_end" required></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Ganjil PTS mulai</label><input class="input" type="date" name="ganjil_pts_start"></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Ganjil PTS selesai</label><input class="input" type="date" name="ganjil_pts_end"></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Ganjil PAS mulai</label><input class="input" type="date" name="ganjil_pas_start"></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Ganjil PAS selesai</label><input class="input" type="date" name="ganjil_pas_end"></div>
       </div>
-      <div class="field" style="flex: 0 0 auto"><button class="btn btn-primary" type="submit">Buat</button></div>
+
+      <div class="row mt-2" style="gap:.75rem; flex-wrap:wrap">
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Genap mulai *</label><input class="input" type="date" name="genap_start" required></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Genap selesai *</label><input class="input" type="date" name="genap_end" required></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Genap PTS mulai</label><input class="input" type="date" name="genap_pts_start"></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Genap PTS selesai</label><input class="input" type="date" name="genap_pts_end"></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Genap PAS mulai</label><input class="input" type="date" name="genap_pas_start"></div>
+        <div class="field" style="flex:1; min-width:160px"><label class="label">Genap PAS selesai</label><input class="input" type="date" name="genap_pas_end"></div>
+      </div>
+
+      <div class="mt-3" style="text-align:right">
+        <button class="btn btn-primary" type="submit">Buat</button>
+      </div>
     </form>
   </div>
 </div>
@@ -469,29 +518,68 @@ require __DIR__ . '/../../includes/header.php';
 
 <?php if ($u['role'] === 'administrator' && $editYear): ?>
 <div class="card mb-4">
-  <div class="card-header"><h3 class="card-title">Edit Tanggal Semester — <?= esc($editYear['label']) ?></h3></div>
+  <div class="card-header"><h3 class="card-title">Edit Tanggal Semester &amp; PTS/PAS — <?= esc($editYear['label']) ?></h3></div>
   <div class="card-body">
-    <form method="post" class="row" style="align-items:end; gap: .75rem">
+    <form method="post">
       <?= csrf_field() ?>
       <input type="hidden" name="op" value="edit_dates">
       <input type="hidden" name="year_id" value="<?= (int)$editYear['id'] ?>">
-      <div class="field" style="flex:1; min-width:220px">
-        <label class="label">Ganjil mulai</label>
-        <input class="input" type="date" name="ganjil_start" value="<?= esc($editDates['ganjil']['start'] ?? '') ?>" required>
+
+      <div class="row" style="gap:.75rem; flex-wrap:wrap">
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Ganjil mulai *</label>
+          <input class="input" type="date" name="ganjil_start" value="<?= esc($editDates['ganjil']['start'] ?? '') ?>" required>
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Ganjil selesai *</label>
+          <input class="input" type="date" name="ganjil_end" value="<?= esc($editDates['ganjil']['end'] ?? '') ?>" required>
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Ganjil PTS mulai</label>
+          <input class="input" type="date" name="ganjil_pts_start" value="<?= esc($editDates['ganjil']['pts_start'] ?? '') ?>">
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Ganjil PTS selesai</label>
+          <input class="input" type="date" name="ganjil_pts_end" value="<?= esc($editDates['ganjil']['pts_end'] ?? '') ?>">
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Ganjil PAS mulai</label>
+          <input class="input" type="date" name="ganjil_pas_start" value="<?= esc($editDates['ganjil']['pas_start'] ?? '') ?>">
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Ganjil PAS selesai</label>
+          <input class="input" type="date" name="ganjil_pas_end" value="<?= esc($editDates['ganjil']['pas_end'] ?? '') ?>">
+        </div>
       </div>
-      <div class="field" style="flex:1; min-width:220px">
-        <label class="label">Ganjil selesai</label>
-        <input class="input" type="date" name="ganjil_end" value="<?= esc($editDates['ganjil']['end'] ?? '') ?>" required>
+
+      <div class="row mt-2" style="gap:.75rem; flex-wrap:wrap">
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Genap mulai *</label>
+          <input class="input" type="date" name="genap_start" value="<?= esc($editDates['genap']['start'] ?? '') ?>" required>
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Genap selesai *</label>
+          <input class="input" type="date" name="genap_end" value="<?= esc($editDates['genap']['end'] ?? '') ?>" required>
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Genap PTS mulai</label>
+          <input class="input" type="date" name="genap_pts_start" value="<?= esc($editDates['genap']['pts_start'] ?? '') ?>">
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Genap PTS selesai</label>
+          <input class="input" type="date" name="genap_pts_end" value="<?= esc($editDates['genap']['pts_end'] ?? '') ?>">
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Genap PAS mulai</label>
+          <input class="input" type="date" name="genap_pas_start" value="<?= esc($editDates['genap']['pas_start'] ?? '') ?>">
+        </div>
+        <div class="field" style="flex:1; min-width:160px">
+          <label class="label">Genap PAS selesai</label>
+          <input class="input" type="date" name="genap_pas_end" value="<?= esc($editDates['genap']['pas_end'] ?? '') ?>">
+        </div>
       </div>
-      <div class="field" style="flex:1; min-width:220px">
-        <label class="label">Genap mulai</label>
-        <input class="input" type="date" name="genap_start" value="<?= esc($editDates['genap']['start'] ?? '') ?>" required>
-      </div>
-      <div class="field" style="flex:1; min-width:220px">
-        <label class="label">Genap selesai</label>
-        <input class="input" type="date" name="genap_end" value="<?= esc($editDates['genap']['end'] ?? '') ?>" required>
-      </div>
-      <div class="field" style="flex:0 0 auto">
+
+      <div class="mt-3" style="text-align:right">
         <button class="btn btn-primary" type="submit">Simpan</button>
         <a class="btn btn-ghost" href="<?= esc(url('admin/academic_years.php')) ?>">Batal</a>
       </div>
@@ -515,7 +603,10 @@ require __DIR__ . '/../../includes/header.php';
         <tr>
           <td><strong><?= esc($y['label']) ?></strong></td>
           <td><?= $y['is_active'] ? '<span class="badge badge-success">Aktif</span>' : '<span class="badge">Nonaktif</span>' ?></td>
-          <?php foreach ([['ganjil', (int)$y['gj_lock']], ['genap', (int)$y['gn_lock']]] as [$sem, $val]): ?>
+          <?php foreach ([
+            ['ganjil', (int)$y['gj_lock'], $y['gj_range'], $y['gj_pts_range'], $y['gj_pas_range']],
+            ['genap',  (int)$y['gn_lock'], $y['gn_range'], $y['gn_pts_range'], $y['gn_pas_range']],
+          ] as [$sem, $val, $range, $ptsRange, $pasRange]): ?>
             <td>
               <?php if ($u['role'] === 'administrator'): ?>
                 <form method="post" style="display:inline-flex; align-items:center; gap:.5rem; margin:0">
@@ -533,7 +624,11 @@ require __DIR__ . '/../../includes/header.php';
                 <span class="badge <?= $val ? 'badge-danger' : 'badge-success' ?>"><?= $val ? '🔒 Terkunci' : '🔓 Terbuka' ?></span>
               <?php endif; ?>
               <div class="text-muted" style="font-size:.85rem; margin-top:.4rem">
-                <?= esc($sem === 'ganjil' ? $y['gj_range'] : $y['gn_range']) ?>
+                <?= esc($range) ?>
+              </div>
+              <div class="text-muted" style="font-size:.78rem; margin-top:.2rem">
+                PTS: <?= esc($ptsRange ?: '—') ?><br>
+                PAS: <?= esc($pasRange ?: '—') ?>
               </div>
             </td>
           <?php endforeach; ?>
